@@ -60,7 +60,7 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: 'Missing audioData or mimeType in request body.' });
   }
 
-  const prompt = `You are a medical transcription assistant. Listen to this audio recording of a clinical consultation.
+  const prompt = `You are a medical transcription assistant. Listen to this audio recording of a clinical consultation. The conversation may be in any language — always output the transcript and all descriptions in English, translating as needed.
 
 Your task is to:
 1. Transcribe the audio accurately, labeling each speaker turn as "Doctor" or "Patient" based on context clues (tone, vocabulary, questions being asked). If speaker roles cannot be confidently determined, use "Speaker 1" and "Speaker 2".
