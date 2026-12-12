@@ -1,0 +1,73 @@
+async function upstash(restUrl, token, command) {
+  const res = await fetch(restUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(command),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`Upstash error ${res.status}: ${text}`);
+  }
+  return res.json();
+}
+
+export default async function handler(req, res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+  if (req.method === 'OPTIONS') return res.status(200).end();
+
+  const restUrl = process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+
+  if (!restUrl || !token) {
+    return res.status(500).json({
+      error: 'Session storage not configured. Add UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN to Vercel environment variables.',
+    });
+  }
+
+  // GET — desktop polls for session result
+  if (req.method === 'GET') {
+    const { id } = req.query;
+    if (!id) return res.status(400).json({ error: 'Missing session id' });
+
+    try {
+      const { result } = await upstash(restUrl, token, ['GET', `ds:session:${id}`]);
+      if (!result) return res.status(200).json({ ready: false });
+      const data = JSON.parse(result);
+      return res.status(200).json({ ready: true, ...data });
+    } catch (err) {
+      console.error('Session GET error:', err);
+      return res.status(500).json({ error: err.message });
+    }
+  }
+
+  // POST — phone saves transcription result
+  if (req.method === 'POST') {
+    let body = req.body;
+    if (!body || typeof body === 'string') {
+      try { body = JSON.parse(body || '{}'); } catch {
+        return res.status(400).json({ error: 'Invalid JSON body' });
+      }
+    }
+
+    const { sessionId, transcript, icd10_codes, cpt_codes } = body;
+    if (!sessionId) return res.status(400).json({ error: 'Missing sessionId' });
+
+    try {
+      const value = JSON.stringify({ transcript, icd10_codes, cpt_codes });
+      // Store for 2 hours (7200 seconds)
+      await upstash(restUrl, token, ['SET', `ds:session:${sessionId}`, value, 'EX', 7200]);
+      return res.status(200).json({ ok: true });
+    } catch (err) {
+      console.error('Session POST error:', err);
+      return res.status(500).json({ error: err.message });
+    }
+  }
+
+  return res.status(405).json({ error: 'Method not allowed' });
+}

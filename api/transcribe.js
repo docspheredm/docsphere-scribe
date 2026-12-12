@@ -40,7 +40,8 @@ export default async function handler(req, res) {
 
 Your task is to:
 1. Transcribe the audio accurately, labeling each speaker turn as "Doctor" or "Patient" based on context clues (tone, vocabulary, questions being asked). If speaker roles cannot be confidently determined, use "Speaker 1" and "Speaker 2".
-2. Identify ICD-10-CM diagnosis codes that are clearly mentioned or reasonably implied by the clinical content of the conversation. Only return codes that are well-supported by what was actually said — do not fabricate codes. If no codes are identifiable, return an empty array.
+2. Identify ICD-10-CM diagnosis codes that are clearly mentioned or reasonably implied by the clinical content. Only return codes well-supported by what was actually said — do not fabricate codes. Return an empty array if none are identifiable.
+3. Suggest relevant CPT (Current Procedural Terminology) codes for procedures, examinations, or treatments discussed or implied — including evaluation and management codes, diagnostic procedures (X-rays, labs), and any surgical or therapeutic procedures mentioned. Only return codes well-supported by the conversation. Return an empty array if none are identifiable. These are clinical suggestions only and must be verified by the physician before billing.
 
 Return your response as valid JSON only, with no markdown code fences, no explanation text, nothing outside the JSON. Use this exact structure:
 {
@@ -50,6 +51,9 @@ Return your response as valid JSON only, with no markdown code fences, no explan
   ],
   "icd10_codes": [
     { "code": "E11.9", "description": "Type 2 diabetes mellitus without complications" }
+  ],
+  "cpt_codes": [
+    { "code": "99213", "description": "Office/outpatient visit, established patient, moderate medical decision making" }
   ]
 }`;
 
@@ -150,8 +154,9 @@ Return your response as valid JSON only, with no markdown code fences, no explan
     // Validate shape and normalise
     const transcript = Array.isArray(result.transcript) ? result.transcript : [];
     const icd10Codes = Array.isArray(result.icd10_codes) ? result.icd10_codes : [];
+    const cptCodes = Array.isArray(result.cpt_codes) ? result.cpt_codes : [];
 
-    return res.status(200).json({ transcript, icd10_codes: icd10Codes });
+    return res.status(200).json({ transcript, icd10_codes: icd10Codes, cpt_codes: cptCodes });
 
   } catch (err) {
     console.error('Transcription handler error:', err);

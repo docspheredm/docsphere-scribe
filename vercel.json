@@ -3,8 +3,7 @@
   "outputDirectory": "dist",
   "framework": "vite",
   "functions": {
-    "api/transcribe.js": {
-      "maxDuration": 60
-    }
+    "api/transcribe.js": { "maxDuration": 60 },
+    "api/session.js": { "maxDuration": 10 }
   }
 }

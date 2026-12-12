@@ -1,19 +1,18 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { Mic, Upload, Square, FileAudio, Clipboard, ClipboardCheck, RotateCcw, AlertCircle, CheckCircle2, Loader2 } from 'lucide-react';
+import React, { useState, useRef, useEffect } from 'react';
+import QRCode from 'qrcode';
+import {
+  Mic, Upload, Square, FileAudio, Clipboard, ClipboardCheck,
+  RotateCcw, AlertCircle, CheckCircle2, Loader2, Smartphone, Send,
+} from 'lucide-react';
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
-type AppState = 'idle' | 'recording' | 'captured' | 'transcribing' | 'done' | 'error';
+type AppState = 'idle' | 'recording' | 'captured' | 'transcribing' | 'done' | 'error' | 'sent';
+type ViewMode = 'desktop' | 'phone';
 
-interface TranscriptTurn {
-  speaker: string;
-  text: string;
-}
-
-interface ICD10Code {
-  code: string;
-  description: string;
-}
+interface TranscriptTurn { speaker: string; text: string; }
+interface ICD10Code { code: string; description: string; }
+interface CPTCode { code: string; description: string; }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -23,27 +22,22 @@ const LOADING_MESSAGES = [
   'Identifying speaker turns…',
   'Extracting clinical content…',
   'Looking up ICD-10 codes…',
+  'Suggesting CPT procedure codes…',
   'Almost there — longer recordings take up to a minute…',
 ];
 
-const MAX_SAFE_SECONDS = 600; // 10 min, warn after this
+const SESSION_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-function formatTime(seconds: number): string {
-  const m = Math.floor(seconds / 60).toString().padStart(2, '0');
-  const s = (seconds % 60).toString().padStart(2, '0');
-  return `${m}:${s}`;
+function formatTime(s: number): string {
+  return `${Math.floor(s / 60).toString().padStart(2, '0')}:${(s % 60).toString().padStart(2, '0')}`;
 }
 
 function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onloadend = () => {
-      const result = reader.result as string;
-      // Strip the data URL prefix (data:audio/webm;base64,...)
-      resolve(result.split(',')[1]);
-    };
+    reader.onloadend = () => resolve((reader.result as string).split(',')[1]);
     reader.onerror = reject;
     reader.readAsDataURL(blob);
   });
@@ -51,64 +45,116 @@ function blobToBase64(blob: Blob): Promise<string> {
 
 function getSpeakerColor(speaker: string): string {
   const s = speaker.toLowerCase();
-  if (s.includes('doctor') || s.includes('speaker 1')) return '#0891b2';
-  return '#64748b';
+  return (s.includes('doctor') || s.includes('speaker 1')) ? '#0891b2' : '#64748b';
 }
 
-// ── Main Component ─────────────────────────────────────────────────────────────
+function generateSessionId(): string {
+  return Array.from({ length: 9 }, (_, i) =>
+    i === 4 ? '-' : SESSION_CHARS[Math.floor(Math.random() * SESSION_CHARS.length)]
+  ).join('');
+}
+
+async function buildQRDataUrl(sessionId: string): Promise<string> {
+  const url = `${window.location.origin}${window.location.pathname}?s=${sessionId}`;
+  return QRCode.toDataURL(url, {
+    width: 180, margin: 2,
+    color: { dark: '#38bdf8', light: '#0d1f38' },
+  });
+}
+
+// ── App ───────────────────────────────────────────────────────────────────────
 
 export default function App() {
+  const [viewMode, setViewMode] = useState<ViewMode>('desktop');
   const [appState, setAppState] = useState<AppState>('idle');
+  const [sessionId, setSessionId] = useState('');
+  const [qrDataUrl, setQrDataUrl] = useState('');
+
   const [audioBlob, setAudioBlob] = useState<Blob | null>(null);
-  const [audioMimeType, setAudioMimeType] = useState<string>('audio/webm');
+  const [audioMimeType, setAudioMimeType] = useState('audio/webm');
   const [recordingSeconds, setRecordingSeconds] = useState(0);
+
   const [transcript, setTranscript] = useState<TranscriptTurn[]>([]);
   const [icd10Codes, setIcd10Codes] = useState<ICD10Code[]>([]);
+  const [cptCodes, setCptCodes] = useState<CPTCode[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [loadingMsgIndex, setLoadingMsgIndex] = useState(0);
+
   const [transcriptCopied, setTranscriptCopied] = useState(false);
-  const [codesCopied, setCodesCopied] = useState(false);
+  const [icdCopied, setIcdCopied] = useState(false);
+  const [cptCopied, setCptCopied] = useState(false);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
-  const loadingIntervalRef = useRef<number | null>(null);
+  const loadingRef = useRef<number | null>(null);
+  const pollRef = useRef<number | null>(null);
 
-  // Cycle loading messages while transcribing
+  // ── Mount: detect phone vs desktop ────────────────────────────────────────
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const s = params.get('s');
+    if (s) {
+      setViewMode('phone');
+      setSessionId(s);
+    } else {
+      const id = generateSessionId();
+      setSessionId(id);
+      buildQRDataUrl(id).then(setQrDataUrl).catch(console.error);
+    }
+  }, []);
+
+  // ── Desktop polling ────────────────────────────────────────────────────────
+
+  useEffect(() => {
+    if (viewMode !== 'desktop' || appState !== 'idle' || !sessionId) return;
+
+    pollRef.current = window.setInterval(async () => {
+      try {
+        const res = await fetch(`/api/session?id=${sessionId}`);
+        const data = await res.json();
+        if (data.ready) {
+          clearInterval(pollRef.current!);
+          setTranscript(data.transcript || []);
+          setIcd10Codes(data.icd10_codes || []);
+          setCptCodes(data.cpt_codes || []);
+          setAppState('done');
+        }
+      } catch { /* network blip — keep polling */ }
+    }, 3000);
+
+    return () => { if (pollRef.current) clearInterval(pollRef.current); };
+  }, [viewMode, appState, sessionId]);
+
+  // ── Loading message cycle ──────────────────────────────────────────────────
+
   useEffect(() => {
     if (appState === 'transcribing') {
       setLoadingMsgIndex(0);
-      loadingIntervalRef.current = window.setInterval(() => {
+      loadingRef.current = window.setInterval(() => {
         setLoadingMsgIndex(i => (i + 1) % LOADING_MESSAGES.length);
       }, 3500);
     } else {
-      if (loadingIntervalRef.current) clearInterval(loadingIntervalRef.current);
+      if (loadingRef.current) clearInterval(loadingRef.current);
     }
-    return () => { if (loadingIntervalRef.current) clearInterval(loadingIntervalRef.current); };
+    return () => { if (loadingRef.current) clearInterval(loadingRef.current); };
   }, [appState]);
 
-  const stopTimer = useCallback(() => {
-    if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; }
-  }, []);
-
   // ── Recording ──────────────────────────────────────────────────────────────
+
+  const stopTimer = () => { if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; } };
 
   const startRecording = async () => {
     setErrorMessage(null);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-
-      // Pick a supported mimeType
-      const preferredTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
-      const mimeType = preferredTypes.find(t => MediaRecorder.isTypeSupported(t)) || '';
-
+      const preferred = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
+      const mimeType = preferred.find(t => MediaRecorder.isTypeSupported(t)) || '';
       const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
       chunksRef.current = [];
 
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) chunksRef.current.push(e.data);
-      };
-
+      recorder.ondataavailable = (e) => { if (e.data.size > 0) chunksRef.current.push(e.data); };
       recorder.onstop = () => {
         stream.getTracks().forEach(t => t.stop());
         const blob = new Blob(chunksRef.current, { type: recorder.mimeType || 'audio/webm' });
@@ -117,20 +163,18 @@ export default function App() {
         setAppState('captured');
       };
 
-      recorder.start(1000); // collect chunks every second
+      recorder.start(1000);
       mediaRecorderRef.current = recorder;
-
       setRecordingSeconds(0);
       setAppState('recording');
-      timerRef.current = window.setInterval(() => {
-        setRecordingSeconds(s => s + 1);
-      }, 1000);
-
-    } catch (err: any) {
-      const msg = err.name === 'NotAllowedError'
-        ? 'Microphone access denied. Please allow mic access in your browser and try again.'
-        : `Could not start recording: ${err.message}`;
-      setErrorMessage(msg);
+      timerRef.current = window.setInterval(() => setRecordingSeconds(s => s + 1), 1000);
+    } catch (err: unknown) {
+      const e = err as Error;
+      setErrorMessage(
+        e.name === 'NotAllowedError'
+          ? 'Microphone access denied. Please allow mic access in your browser and try again.'
+          : `Could not start recording: ${e.message}`
+      );
     }
   };
 
@@ -151,7 +195,6 @@ export default function App() {
     setAudioMimeType(file.type || 'audio/mpeg');
     setRecordingSeconds(0);
     setAppState('captured');
-    // Reset the input so the same file can be re-selected after a clear
     e.target.value = '';
   };
 
@@ -165,15 +208,6 @@ export default function App() {
     try {
       const base64 = await blobToBase64(audioBlob);
 
-      // Warn if payload is large (base64 adds ~33% overhead; 4.5MB limit on Vercel Hobby)
-      const estimatedBytes = base64.length * 0.75;
-      if (estimatedBytes > 4_000_000) {
-        setErrorMessage(
-          'Warning: this audio file is large and may exceed the 4.5 MB upload limit on the free Vercel plan. ' +
-          'If this fails, try a shorter recording (under 10 minutes at typical voice quality).'
-        );
-      }
-
       const response = await fetch('/api/transcribe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -181,22 +215,40 @@ export default function App() {
       });
 
       const data = await response.json();
+      if (!response.ok) throw new Error(data.error || `Server error ${response.status}`);
 
-      if (!response.ok) {
-        throw new Error(data.error || `Server error ${response.status}`);
+      const t = data.transcript || [];
+      const icd = data.icd10_codes || [];
+      const cpt = data.cpt_codes || [];
+
+      setTranscript(t);
+      setIcd10Codes(icd);
+      setCptCodes(cpt);
+
+      // If on phone, push results to desktop session
+      if (viewMode === 'phone' && sessionId) {
+        try {
+          await fetch('/api/session', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessionId, transcript: t, icd10_codes: icd, cpt_codes: cpt }),
+          });
+          setAppState('sent');
+        } catch {
+          // Session sync failed — still show results locally
+          setAppState('done');
+        }
+      } else {
+        setAppState('done');
       }
-
-      setTranscript(data.transcript || []);
-      setIcd10Codes(data.icd10_codes || []);
-      setAppState('done');
-
-    } catch (err: any) {
-      setErrorMessage(err.message || 'Transcription failed. Please try again.');
+    } catch (err: unknown) {
+      const e = err as Error;
+      setErrorMessage(e.message || 'Transcription failed. Please try again.');
       setAppState('error');
     }
   };
 
-  // ── Clear ──────────────────────────────────────────────────────────────────
+  // ── Clear / New session ────────────────────────────────────────────────────
 
   const clearSession = () => {
     stopTimer();
@@ -206,37 +258,306 @@ export default function App() {
     setRecordingSeconds(0);
     setTranscript([]);
     setIcd10Codes([]);
+    setCptCodes([]);
     setErrorMessage(null);
     setTranscriptCopied(false);
-    setCodesCopied(false);
+    setIcdCopied(false);
+    setCptCopied(false);
+
+    if (viewMode === 'desktop') {
+      const id = generateSessionId();
+      setSessionId(id);
+      buildQRDataUrl(id).then(setQrDataUrl).catch(console.error);
+    }
   };
 
-  // ── Copy ───────────────────────────────────────────────────────────────────
+  // ── Copy helpers ───────────────────────────────────────────────────────────
 
-  const copyTranscript = async () => {
-    const text = transcript.map(t => `${t.speaker}: ${t.text}`).join('\n\n');
+  const copy = async (text: string, setter: (v: boolean) => void) => {
     await navigator.clipboard.writeText(text);
-    setTranscriptCopied(true);
-    setTimeout(() => setTranscriptCopied(false), 2000);
+    setter(true);
+    setTimeout(() => setter(false), 2000);
   };
 
-  const copyCodes = async () => {
-    const text = icd10Codes.map(c => `${c.code} — ${c.description}`).join('\n');
-    await navigator.clipboard.writeText(text);
-    setCodesCopied(true);
-    setTimeout(() => setCodesCopied(false), 2000);
-  };
+  const copyTranscript = () =>
+    copy(transcript.map(t => `${t.speaker}: ${t.text}`).join('\n\n'), setTranscriptCopied);
+  const copyIcd = () =>
+    copy(icd10Codes.map(c => `${c.code} — ${c.description}`).join('\n'), setIcdCopied);
+  const copyCpt = () =>
+    copy(cptCodes.map(c => `${c.code} — ${c.description}`).join('\n'), setCptCopied);
 
-  // ── Render ─────────────────────────────────────────────────────────────────
+  // ── Shared sub-components ──────────────────────────────────────────────────
+
+  const CodeSection = ({
+    title, codes, copied, onCopy, disclaimer,
+  }: {
+    title: string;
+    codes: { code: string; description: string }[];
+    copied: boolean;
+    onCopy: () => void;
+    disclaimer?: string;
+  }) => (
+    <div className="rounded-2xl border border-slate-700 overflow-hidden" style={{ backgroundColor: '#0d1f38' }}>
+      <div className="flex items-center justify-between px-6 py-4 border-b border-slate-700">
+        <div>
+          <h3 className="font-semibold text-white">{title}</h3>
+          {disclaimer && <p className="text-xs text-amber-400 mt-0.5">{disclaimer}</p>}
+        </div>
+        {codes.length > 0 && (
+          <button onClick={onCopy}
+            className="flex items-center gap-2 text-sm px-3 py-1.5 rounded-lg transition-colors"
+            style={{ color: copied ? '#22c55e' : '#94a3b8', backgroundColor: '#ffffff08' }}>
+            {copied ? <ClipboardCheck size={15} /> : <Clipboard size={15} />}
+            {copied ? 'Copied!' : 'Copy codes'}
+          </button>
+        )}
+      </div>
+      <div className="p-6">
+        {codes.length === 0 ? (
+          <p className="text-slate-500 italic text-sm">No codes were confidently identified from this conversation.</p>
+        ) : (
+          <div className="space-y-3">
+            {codes.map((c, i) => (
+              <div key={i} className="flex items-start gap-4 py-3 border-b border-slate-800 last:border-0">
+                <span className="font-mono font-bold text-sm shrink-0 px-2 py-0.5 rounded"
+                  style={{ backgroundColor: '#0891b215', color: '#0891b2', border: '1px solid #0891b230' }}>
+                  {c.code}
+                </span>
+                <span className="text-slate-200 text-sm leading-relaxed">{c.description}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  const RecordingUI = () => (
+    <>
+      {appState === 'idle' && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <button onClick={startRecording}
+            className="group p-6 rounded-2xl border border-slate-700 hover:border-cyan-500 transition-all text-left"
+            style={{ backgroundColor: '#0d1f38' }}>
+            <div className="w-12 h-12 rounded-xl flex items-center justify-center mb-4"
+              style={{ backgroundColor: '#0891b210', border: '1px solid #0891b230' }}>
+              <Mic size={24} style={{ color: '#0891b2' }} />
+            </div>
+            <h3 className="font-semibold text-white mb-1">Record</h3>
+            <p className="text-slate-400 text-sm">Use microphone to record live</p>
+          </button>
+
+          <label className="group p-6 rounded-2xl border border-slate-700 hover:border-cyan-500 transition-all cursor-pointer block"
+            style={{ backgroundColor: '#0d1f38' }}>
+            <div className="w-12 h-12 rounded-xl flex items-center justify-center mb-4"
+              style={{ backgroundColor: '#0891b210', border: '1px solid #0891b230' }}>
+              <Upload size={24} style={{ color: '#0891b2' }} />
+            </div>
+            <h3 className="font-semibold text-white mb-1">Upload Audio</h3>
+            <p className="text-slate-400 text-sm">mp3, wav, m4a, webm</p>
+            <input type="file" accept="audio/*" className="hidden" onChange={handleFileUpload} />
+          </label>
+        </div>
+      )}
+
+      {appState === 'recording' && (
+        <div className="flex flex-col items-center space-y-8 py-8">
+          <div className="relative flex items-center justify-center">
+            <div className="absolute w-28 h-28 rounded-full animate-ping opacity-20" style={{ backgroundColor: '#dc2626' }} />
+            <div className="w-16 h-16 rounded-full flex items-center justify-center relative z-10" style={{ backgroundColor: '#dc2626' }}>
+              <Mic size={26} className="text-white" />
+            </div>
+          </div>
+          <div className="text-center">
+            <div className="text-4xl font-mono font-bold text-white">{formatTime(recordingSeconds)}</div>
+            <p className="text-slate-400 mt-1">Recording…</p>
+          </div>
+          <button onClick={stopRecording}
+            className="flex items-center gap-3 px-6 py-3 rounded-xl font-semibold text-white"
+            style={{ backgroundColor: '#dc2626' }}>
+            <Square size={18} fill="white" /> Stop Recording
+          </button>
+        </div>
+      )}
+
+      {appState === 'captured' && audioBlob && (
+        <div className="flex flex-col items-center space-y-6 py-4">
+          <div className="p-6 rounded-2xl border border-slate-700 w-full max-w-sm text-center space-y-3"
+            style={{ backgroundColor: '#0d1f38' }}>
+            <div className="w-12 h-12 rounded-xl flex items-center justify-center mx-auto"
+              style={{ backgroundColor: '#0891b210', border: '1px solid #0891b230' }}>
+              <FileAudio size={24} style={{ color: '#0891b2' }} />
+            </div>
+            <div>
+              <p className="text-white font-semibold">Audio ready</p>
+              <p className="text-slate-400 text-sm mt-1">
+                {recordingSeconds > 0 ? `Recorded: ${formatTime(recordingSeconds)}` : `${(audioBlob.size / 1024 / 1024).toFixed(2)} MB`}
+              </p>
+            </div>
+          </div>
+          <div className="flex gap-3 w-full max-w-sm">
+            <button onClick={transcribe}
+              className="flex-1 py-3 px-5 rounded-xl font-semibold text-white"
+              style={{ backgroundColor: '#0891b2' }}>
+              Transcribe
+            </button>
+            <button onClick={clearSession}
+              className="py-3 px-4 rounded-xl text-slate-400 border border-slate-700"
+              style={{ backgroundColor: '#0d1f38' }}>
+              <RotateCcw size={16} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {appState === 'transcribing' && (
+        <div className="flex flex-col items-center space-y-6 py-10">
+          <Loader2 size={48} className="animate-spin" style={{ color: '#0891b2' }} />
+          <div className="text-center space-y-2">
+            <p className="text-white font-semibold">Processing…</p>
+            <p className="text-slate-400 text-sm min-h-[36px]">{LOADING_MESSAGES[loadingMsgIndex]}</p>
+            <p className="text-slate-500 text-xs">Up to 60 seconds for longer recordings. Keep this page open.</p>
+          </div>
+        </div>
+      )}
+    </>
+  );
+
+  // ── Results ────────────────────────────────────────────────────────────────
+
+  const ResultsView = ({ showSyncBadge }: { showSyncBadge?: boolean }) => (
+    <div className="space-y-6">
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-3">
+          <CheckCircle2 size={22} style={{ color: '#22c55e' }} />
+          <div>
+            <h2 className="text-lg font-semibold text-white">Transcription complete</h2>
+            {showSyncBadge && (
+              <p className="text-xs text-cyan-400 flex items-center gap-1 mt-0.5">
+                <Send size={11} /> Results also sent to your computer
+              </p>
+            )}
+          </div>
+        </div>
+        <button onClick={clearSession}
+          className="flex items-center gap-2 text-sm text-slate-400 hover:text-white px-3 py-2 rounded-lg border border-slate-700"
+          style={{ backgroundColor: '#0d1f38' }}>
+          <RotateCcw size={13} /> New
+        </button>
+      </div>
+
+      {/* Transcript */}
+      <div className="rounded-2xl border border-slate-700 overflow-hidden" style={{ backgroundColor: '#0d1f38' }}>
+        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-700">
+          <h3 className="font-semibold text-white">Transcript</h3>
+          <button onClick={copyTranscript}
+            className="flex items-center gap-2 text-sm px-3 py-1.5 rounded-lg"
+            style={{ color: transcriptCopied ? '#22c55e' : '#94a3b8', backgroundColor: '#ffffff08' }}>
+            {transcriptCopied ? <ClipboardCheck size={15} /> : <Clipboard size={15} />}
+            {transcriptCopied ? 'Copied!' : 'Copy text'}
+          </button>
+        </div>
+        <div className="p-6 max-h-72 overflow-y-auto space-y-4">
+          {transcript.length === 0 ? (
+            <p className="text-slate-500 italic text-sm">No transcript returned. The audio may contain no speech.</p>
+          ) : transcript.map((turn, i) => (
+            <div key={i} className="flex gap-3">
+              <span className="font-semibold text-sm shrink-0 w-20 pt-0.5" style={{ color: getSpeakerColor(turn.speaker) }}>
+                {turn.speaker}
+              </span>
+              <p className="text-slate-200 text-sm leading-relaxed">{turn.text}</p>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <CodeSection title="ICD-10 Codes" codes={icd10Codes} copied={icdCopied} onCopy={copyIcd} />
+
+      <CodeSection
+        title="CPT Codes"
+        codes={cptCodes}
+        copied={cptCopied}
+        onCopy={copyCpt}
+        disclaimer="Suggested only — verify before billing"
+      />
+
+      <p className="text-center text-xs text-slate-600">
+        This transcript exists only in your browser session. Refresh or close this tab to permanently delete it.
+      </p>
+    </div>
+  );
+
+  // ── Error view ─────────────────────────────────────────────────────────────
+
+  const ErrorView = () => (
+    <div className="flex flex-col items-center space-y-5 py-10">
+      <div className="w-14 h-14 rounded-full flex items-center justify-center" style={{ backgroundColor: '#dc262615' }}>
+        <AlertCircle size={28} style={{ color: '#dc2626' }} />
+      </div>
+      <div className="text-center space-y-1 max-w-md">
+        <p className="text-white font-semibold">Transcription failed</p>
+        <p className="text-slate-400 text-sm">{errorMessage}</p>
+      </div>
+      <button onClick={clearSession}
+        className="flex items-center gap-2 px-5 py-3 rounded-xl font-medium text-white"
+        style={{ backgroundColor: '#0891b2' }}>
+        <RotateCcw size={15} /> Try again
+      </button>
+    </div>
+  );
+
+  // ── Phone view ─────────────────────────────────────────────────────────────
+
+  if (viewMode === 'phone') {
+    return (
+      <div className="min-h-screen font-sans" style={{ backgroundColor: '#0a1628', color: '#f1f5f9' }}>
+        <header className="border-b border-slate-800 px-5 py-4 flex items-center gap-3">
+          <div className="w-7 h-7 rounded-lg flex items-center justify-center font-bold text-white text-sm"
+            style={{ backgroundColor: '#0891b2' }}>D</div>
+          <span className="font-semibold text-white">DocSphere Transcribe</span>
+        </header>
+
+        <main className="max-w-lg mx-auto px-4 py-8 space-y-6">
+          <div className="text-center space-y-1">
+            <p className="text-slate-400 text-sm">Session</p>
+            <p className="font-mono font-bold text-lg tracking-widest" style={{ color: '#0891b2' }}>{sessionId}</p>
+          </div>
+
+          {appState === 'sent' ? (
+            <div className="flex flex-col items-center space-y-4 py-8">
+              <div className="w-16 h-16 rounded-full flex items-center justify-center" style={{ backgroundColor: '#0891b220' }}>
+                <Send size={28} style={{ color: '#0891b2' }} />
+              </div>
+              <div className="text-center">
+                <p className="text-white font-semibold text-lg">Results sent!</p>
+                <p className="text-slate-400 text-sm mt-1">Your computer should now show the transcript and codes.</p>
+              </div>
+              {/* Also show results on phone */}
+              <button onClick={() => setAppState('done')}
+                className="text-sm text-slate-400 underline mt-2">
+                View results on this phone too
+              </button>
+            </div>
+          ) : appState === 'done' ? (
+            <ResultsView showSyncBadge />
+          ) : appState === 'error' ? (
+            <ErrorView />
+          ) : (
+            <RecordingUI />
+          )}
+        </main>
+      </div>
+    );
+  }
+
+  // ── Desktop view ───────────────────────────────────────────────────────────
 
   return (
     <div className="min-h-screen font-sans" style={{ backgroundColor: '#0a1628', color: '#f1f5f9' }}>
-
-      {/* Header */}
       <header className="border-b border-slate-800 px-6 py-4 flex items-center justify-between">
         <div className="flex items-center gap-3">
           <div className="w-8 h-8 rounded-lg flex items-center justify-center font-bold text-white text-sm"
-               style={{ backgroundColor: '#0891b2' }}>D</div>
+            style={{ backgroundColor: '#0891b2' }}>D</div>
           <div>
             <span className="font-semibold text-white tracking-tight">DocSphere</span>
             <span className="text-slate-400 ml-2 text-sm">Transcribe</span>
@@ -247,284 +568,69 @@ export default function App() {
         </span>
       </header>
 
-      <main className="max-w-4xl mx-auto px-4 py-10">
+      <main className="max-w-5xl mx-auto px-4 py-10">
 
-        {/* Privacy notice on mobile */}
-        <p className="text-xs text-slate-500 text-center mb-8 sm:hidden">
-          Audio and transcripts are processed for this session only and are not stored.
-          Closing or refreshing this page permanently deletes everything.
-        </p>
+        {(appState === 'done') && <ResultsView />}
+        {(appState === 'error') && <ErrorView />}
 
-        {/* ── IDLE ── */}
-        {appState === 'idle' && (
-          <div className="space-y-8">
-            <div className="text-center space-y-3">
-              <h1 className="text-4xl font-bold text-white">Medical Transcription</h1>
-              <p className="text-slate-400 max-w-lg mx-auto">
-                Record or upload a consultation. Gemini AI will transcribe the conversation with
-                speaker labels and extract relevant ICD-10 diagnosis codes.
-              </p>
+        {(appState !== 'done' && appState !== 'error') && (
+          <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+
+            {/* Left: record / upload / recording states */}
+            <div className="lg:col-span-3 space-y-4">
+              <h2 className="text-xl font-semibold text-white">Record here</h2>
+              <RecordingUI />
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-5 mt-10">
-              {/* Record card */}
-              <button
-                onClick={startRecording}
-                className="group p-8 rounded-2xl border border-slate-700 hover:border-cyan-500 transition-all duration-200 text-left"
-                style={{ backgroundColor: '#0d1f38' }}
-              >
-                <div className="w-14 h-14 rounded-xl flex items-center justify-center mb-5 transition-colors"
-                     style={{ backgroundColor: '#0891b210', border: '1px solid #0891b230' }}>
-                  <Mic size={28} style={{ color: '#0891b2' }} />
-                </div>
-                <h2 className="text-xl font-semibold text-white mb-2">Record</h2>
-                <p className="text-slate-400 text-sm leading-relaxed">
-                  Start the microphone and record a live consultation. Click Stop when done.
-                </p>
-              </button>
-
-              {/* Upload card */}
-              <label
-                className="group p-8 rounded-2xl border border-slate-700 hover:border-cyan-500 transition-all duration-200 cursor-pointer block"
-                style={{ backgroundColor: '#0d1f38' }}
-              >
-                <div className="w-14 h-14 rounded-xl flex items-center justify-center mb-5"
-                     style={{ backgroundColor: '#0891b210', border: '1px solid #0891b230' }}>
-                  <Upload size={28} style={{ color: '#0891b2' }} />
-                </div>
-                <h2 className="text-xl font-semibold text-white mb-2">Upload Audio</h2>
-                <p className="text-slate-400 text-sm leading-relaxed">
-                  Upload an existing audio file (mp3, wav, m4a, webm). Accepts most common formats.
-                </p>
-                <input
-                  type="file"
-                  accept="audio/*"
-                  className="hidden"
-                  onChange={handleFileUpload}
-                />
-              </label>
-            </div>
-
-            <p className="text-center text-xs text-slate-600">
-              Audio and transcripts are processed for this session only and are not stored.
-              Closing or refreshing this page permanently deletes everything.
-            </p>
-          </div>
-        )}
-
-        {/* ── RECORDING ── */}
-        {appState === 'recording' && (
-          <div className="flex flex-col items-center justify-center space-y-10 py-12">
-            {/* Pulsing indicator */}
-            <div className="relative flex items-center justify-center">
-              <div className="absolute w-32 h-32 rounded-full animate-ping opacity-20"
-                   style={{ backgroundColor: '#dc2626' }} />
-              <div className="absolute w-24 h-24 rounded-full animate-ping opacity-10 animation-delay-300"
-                   style={{ backgroundColor: '#dc2626', animationDelay: '0.3s' }} />
-              <div className="w-16 h-16 rounded-full flex items-center justify-center relative z-10"
-                   style={{ backgroundColor: '#dc2626' }}>
-                <Mic size={28} className="text-white" />
-              </div>
-            </div>
-
-            <div className="text-center space-y-2">
-              <div className="text-5xl font-mono font-bold text-white">{formatTime(recordingSeconds)}</div>
-              <p className="text-slate-400">Recording in progress…</p>
-              {recordingSeconds > MAX_SAFE_SECONDS && (
-                <p className="text-amber-400 text-sm">
-                  Long recording detected. Files over ~10 minutes may exceed the 4.5 MB upload limit.
-                </p>
-              )}
-            </div>
-
-            <button
-              onClick={stopRecording}
-              className="flex items-center gap-3 px-8 py-4 rounded-xl font-semibold text-white transition-all hover:opacity-90"
-              style={{ backgroundColor: '#dc2626' }}
-            >
-              <Square size={20} fill="white" />
-              Stop Recording
-            </button>
-          </div>
-        )}
-
-        {/* ── CAPTURED ── */}
-        {appState === 'captured' && audioBlob && (
-          <div className="flex flex-col items-center space-y-8 py-8">
-            <div className="p-8 rounded-2xl border border-slate-700 w-full max-w-md text-center space-y-4"
-                 style={{ backgroundColor: '#0d1f38' }}>
-              <div className="w-16 h-16 rounded-xl flex items-center justify-center mx-auto"
-                   style={{ backgroundColor: '#0891b210', border: '1px solid #0891b230' }}>
-                <FileAudio size={32} style={{ color: '#0891b2' }} />
-              </div>
-              <div>
-                <p className="text-white font-semibold">Audio ready</p>
-                <p className="text-slate-400 text-sm mt-1">
-                  {recordingSeconds > 0
-                    ? `Recorded: ${formatTime(recordingSeconds)}`
-                    : `File: ${(audioBlob.size / 1024 / 1024).toFixed(2)} MB`}
-                </p>
-                <p className="text-slate-500 text-xs mt-1">{audioMimeType}</p>
-              </div>
-            </div>
-
-            <div className="flex flex-col sm:flex-row gap-3 w-full max-w-md">
-              <button
-                onClick={transcribe}
-                className="flex-1 py-4 px-6 rounded-xl font-semibold text-white transition-all hover:opacity-90 flex items-center justify-center gap-2"
-                style={{ backgroundColor: '#0891b2' }}
-              >
-                Transcribe
-              </button>
-              <button
-                onClick={clearSession}
-                className="py-4 px-6 rounded-xl font-medium text-slate-400 border border-slate-700 hover:border-slate-600 transition-all flex items-center justify-center gap-2"
-                style={{ backgroundColor: '#0d1f38' }}
-              >
-                <RotateCcw size={16} />
-                Start over
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* ── TRANSCRIBING ── */}
-        {appState === 'transcribing' && (
-          <div className="flex flex-col items-center justify-center space-y-8 py-16">
-            <div className="relative">
-              <Loader2 size={56} className="animate-spin" style={{ color: '#0891b2' }} />
-            </div>
-            <div className="text-center space-y-3 max-w-sm">
-              <p className="text-xl font-semibold text-white">Processing your audio</p>
-              <p className="text-slate-400 text-sm min-h-[40px] transition-all duration-500">
-                {LOADING_MESSAGES[loadingMsgIndex]}
-              </p>
-              <p className="text-slate-500 text-xs">
-                Short consultations: ~15 seconds. Longer recordings: up to 60 seconds.
-                This page will not freeze — keep waiting.
-              </p>
-            </div>
-          </div>
-        )}
-
-        {/* ── DONE ── */}
-        {appState === 'done' && (
-          <div className="space-y-8">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <CheckCircle2 size={24} style={{ color: '#22c55e' }} />
-                <h2 className="text-xl font-semibold text-white">Transcription complete</h2>
-              </div>
-              <button
-                onClick={clearSession}
-                className="flex items-center gap-2 text-sm text-slate-400 hover:text-white transition-colors px-4 py-2 rounded-lg border border-slate-700 hover:border-slate-600"
-                style={{ backgroundColor: '#0d1f38' }}
-              >
-                <RotateCcw size={14} />
-                New session
-              </button>
-            </div>
-
-            {/* Transcript */}
-            <div className="rounded-2xl border border-slate-700 overflow-hidden" style={{ backgroundColor: '#0d1f38' }}>
-              <div className="flex items-center justify-between px-6 py-4 border-b border-slate-700">
-                <h3 className="font-semibold text-white">Transcript</h3>
-                <button
-                  onClick={copyTranscript}
-                  className="flex items-center gap-2 text-sm px-3 py-1.5 rounded-lg transition-colors"
-                  style={{ color: transcriptCopied ? '#22c55e' : '#94a3b8', backgroundColor: '#ffffff08' }}
-                >
-                  {transcriptCopied ? <ClipboardCheck size={15} /> : <Clipboard size={15} />}
-                  {transcriptCopied ? 'Copied!' : 'Copy text'}
-                </button>
-              </div>
-              <div className="p-6 max-h-96 overflow-y-auto space-y-5">
-                {transcript.length === 0 ? (
-                  <p className="text-slate-500 italic text-sm">No transcript was returned. The audio may contain no speech.</p>
-                ) : transcript.map((turn, i) => (
-                  <div key={i} className="flex gap-3">
-                    <span
-                      className="font-semibold text-sm shrink-0 w-20 pt-0.5"
-                      style={{ color: getSpeakerColor(turn.speaker) }}
-                    >
-                      {turn.speaker}
-                    </span>
-                    <p className="text-slate-200 text-sm leading-relaxed">{turn.text}</p>
+            {/* Right: phone session panel */}
+            {(appState === 'idle') && (
+              <div className="lg:col-span-2">
+                <div className="rounded-2xl border border-slate-700 p-6 space-y-5 h-full"
+                  style={{ backgroundColor: '#0d1f38' }}>
+                  <div className="flex items-center gap-3">
+                    <Smartphone size={18} style={{ color: '#0891b2' }} />
+                    <h2 className="font-semibold text-white">Record on your phone</h2>
                   </div>
-                ))}
-              </div>
-            </div>
 
-            {/* ICD-10 Codes */}
-            <div className="rounded-2xl border border-slate-700 overflow-hidden" style={{ backgroundColor: '#0d1f38' }}>
-              <div className="flex items-center justify-between px-6 py-4 border-b border-slate-700">
-                <h3 className="font-semibold text-white">ICD-10 Codes</h3>
-                {icd10Codes.length > 0 && (
-                  <button
-                    onClick={copyCodes}
-                    className="flex items-center gap-2 text-sm px-3 py-1.5 rounded-lg transition-colors"
-                    style={{ color: codesCopied ? '#22c55e' : '#94a3b8', backgroundColor: '#ffffff08' }}
-                  >
-                    {codesCopied ? <ClipboardCheck size={15} /> : <Clipboard size={15} />}
-                    {codesCopied ? 'Copied!' : 'Copy codes'}
-                  </button>
-                )}
-              </div>
-              <div className="p-6">
-                {icd10Codes.length === 0 ? (
-                  <p className="text-slate-500 italic text-sm">
-                    No ICD-10 codes were confidently identified from this conversation.
+                  <p className="text-slate-400 text-sm leading-relaxed">
+                    If your computer mic is blocked, scan this QR code on your phone.
+                    Results will appear here automatically.
                   </p>
-                ) : (
-                  <div className="space-y-3">
-                    {icd10Codes.map((code, i) => (
-                      <div key={i} className="flex items-start gap-4 py-3 border-b border-slate-800 last:border-0">
-                        <span
-                          className="font-mono font-bold text-sm shrink-0 px-2 py-0.5 rounded"
-                          style={{ backgroundColor: '#0891b215', color: '#0891b2', border: '1px solid #0891b230' }}
-                        >
-                          {code.code}
-                        </span>
-                        <span className="text-slate-200 text-sm leading-relaxed">{code.description}</span>
+
+                  {/* QR code */}
+                  <div className="flex justify-center">
+                    {qrDataUrl ? (
+                      <img src={qrDataUrl} alt="QR code" className="rounded-xl" width={160} height={160} />
+                    ) : (
+                      <div className="w-40 h-40 rounded-xl flex items-center justify-center border border-slate-700">
+                        <Loader2 size={24} className="animate-spin text-slate-600" />
                       </div>
-                    ))}
+                    )}
                   </div>
-                )}
+
+                  {/* Session code */}
+                  <div className="text-center space-y-1">
+                    <p className="text-xs text-slate-500">Or open this URL on your phone:</p>
+                    <p className="font-mono text-xs text-slate-400 break-all">
+                      {window.location.origin}?s=<span style={{ color: '#0891b2' }}>{sessionId}</span>
+                    </p>
+                  </div>
+
+                  {/* Waiting indicator */}
+                  <div className="flex items-center gap-2 justify-center pt-1">
+                    <div className="w-2 h-2 rounded-full animate-pulse" style={{ backgroundColor: '#0891b2' }} />
+                    <p className="text-xs text-slate-500">Waiting for phone…</p>
+                  </div>
+                </div>
               </div>
-            </div>
-
-            <p className="text-center text-xs text-slate-600">
-              This transcript exists only in your browser session. Refresh or close this tab to permanently delete it.
-            </p>
+            )}
           </div>
         )}
 
-        {/* ── ERROR ── */}
-        {appState === 'error' && (
-          <div className="flex flex-col items-center space-y-6 py-12">
-            <div className="w-16 h-16 rounded-full flex items-center justify-center"
-                 style={{ backgroundColor: '#dc262615' }}>
-              <AlertCircle size={32} style={{ color: '#dc2626' }} />
-            </div>
-            <div className="text-center space-y-2 max-w-md">
-              <p className="text-white font-semibold text-lg">Transcription failed</p>
-              <p className="text-slate-400 text-sm leading-relaxed">{errorMessage}</p>
-            </div>
-            <button
-              onClick={clearSession}
-              className="flex items-center gap-2 px-6 py-3 rounded-xl font-medium text-white transition-all hover:opacity-90"
-              style={{ backgroundColor: '#0891b2' }}
-            >
-              <RotateCcw size={16} />
-              Try again
-            </button>
-          </div>
-        )}
-
-        {/* Inline warning (shown on captured/transcribing states if large file) */}
+        {/* Inline warning (large file, etc.) */}
         {errorMessage && appState !== 'error' && (
           <div className="mt-4 flex gap-3 items-start p-4 rounded-xl border border-amber-500/30 text-amber-300 text-sm"
-               style={{ backgroundColor: '#78350f15' }}>
+            style={{ backgroundColor: '#78350f15' }}>
             <AlertCircle size={16} className="shrink-0 mt-0.5" />
             <p>{errorMessage}</p>
           </div>
