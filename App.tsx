@@ -2,8 +2,9 @@ import React, { useState, useRef, useEffect } from 'react';
 import QRCode from 'qrcode';
 import {
   Mic, Upload, Square, FileAudio, Clipboard, ClipboardCheck,
-  RotateCcw, AlertCircle, CheckCircle2, Loader2, Smartphone, Send,
+  RotateCcw, AlertCircle, CheckCircle2, Loader2, Smartphone, Send, Settings,
 } from 'lucide-react';
+import { isExtensionRuntime, getExtensionConfig, ExtensionConfig } from './services/extensionConfig';
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -83,6 +84,9 @@ export default function App() {
   const [transcriptCopied, setTranscriptCopied] = useState(false);
   const [icdCopied, setIcdCopied] = useState(false);
   const [cptCopied, setCptCopied] = useState(false);
+  const [extensionConfig, setExtensionConfig] = useState<ExtensionConfig | null>(null);
+
+  const runningInExtension = isExtensionRuntime();
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
@@ -90,9 +94,13 @@ export default function App() {
   const loadingRef = useRef<number | null>(null);
   const pollRef = useRef<number | null>(null);
 
-  // ── Mount: detect phone vs desktop ────────────────────────────────────────
+  // ── Mount: load extension config + detect phone mode ──────────────────────
 
   useEffect(() => {
+    if (runningInExtension) {
+      getExtensionConfig().then(setExtensionConfig);
+    }
+
     const params = new URLSearchParams(window.location.search);
     const s = params.get('s');
     if (s) {
@@ -103,12 +111,12 @@ export default function App() {
       setSessionId(id);
       buildQRDataUrl(id).then(setQrDataUrl).catch(console.error);
     }
-  }, []);
+  }, [runningInExtension]);
 
-  // ── Desktop polling ────────────────────────────────────────────────────────
+  // ── Desktop polling for phone results ─────────────────────────────────────
 
   useEffect(() => {
-    if (viewMode !== 'desktop' || appState !== 'idle' || !sessionId) return;
+    if (viewMode !== 'desktop' || appState !== 'idle' || !sessionId || runningInExtension) return;
 
     pollRef.current = window.setInterval(async () => {
       try {
@@ -125,7 +133,7 @@ export default function App() {
     }, 3000);
 
     return () => { if (pollRef.current) clearInterval(pollRef.current); };
-  }, [viewMode, appState, sessionId]);
+  }, [viewMode, appState, sessionId, runningInExtension]);
 
   // ── Loading message cycle ──────────────────────────────────────────────────
 
@@ -202,15 +210,38 @@ export default function App() {
 
   const transcribe = async () => {
     if (!audioBlob) return;
+
+    if (runningInExtension && !extensionConfig?.apiBaseUrl) {
+      setErrorMessage('Set your organisation\'s server URL in Settings before transcribing.');
+      setAppState('error');
+      return;
+    }
+
     setAppState('transcribing');
     setErrorMessage(null);
 
     try {
       const base64 = await blobToBase64(audioBlob);
 
-      const response = await fetch('/api/transcribe', {
+      const estimatedBytes = base64.length * 0.75;
+      if (estimatedBytes > 4_000_000) {
+        setErrorMessage(
+          'Warning: this audio file is large and may exceed the 4.5 MB upload limit. ' +
+          'If this fails, try a shorter recording (under 10 minutes).'
+        );
+      }
+
+      const endpoint = runningInExtension && extensionConfig
+        ? `${extensionConfig.apiBaseUrl}/api/transcribe`
+        : '/api/transcribe';
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (runningInExtension && extensionConfig?.accessCode) {
+        headers['X-Access-Code'] = extensionConfig.accessCode;
+      }
+
+      const response = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ audioData: base64, mimeType: audioMimeType }),
       });
 
@@ -264,10 +295,16 @@ export default function App() {
     setIcdCopied(false);
     setCptCopied(false);
 
-    if (viewMode === 'desktop') {
+    if (viewMode === 'desktop' && !runningInExtension) {
       const id = generateSessionId();
       setSessionId(id);
       buildQRDataUrl(id).then(setQrDataUrl).catch(console.error);
+    }
+  };
+
+  const openSettings = () => {
+    if (typeof chrome !== 'undefined' && chrome.runtime?.openOptionsPage) {
+      chrome.runtime.openOptionsPage();
     }
   };
 
@@ -563,9 +600,17 @@ export default function App() {
             <span className="text-slate-400 ml-2 text-sm">Transcribe</span>
           </div>
         </div>
-        <span className="text-xs text-slate-500 hidden sm:block">
-          Audio and transcripts are not stored. Closing this page permanently deletes everything.
-        </span>
+        <div className="flex items-center gap-4">
+          <span className="text-xs text-slate-500 hidden sm:block">
+            Audio and transcripts are not stored. Closing this page permanently deletes everything.
+          </span>
+          {runningInExtension && (
+            <button onClick={openSettings} title="Settings"
+              className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-white/5 transition-colors">
+              <Settings size={18} />
+            </button>
+          )}
+        </div>
       </header>
 
       <main className="max-w-5xl mx-auto px-4 py-10">
@@ -574,16 +619,15 @@ export default function App() {
         {(appState === 'error') && <ErrorView />}
 
         {(appState !== 'done' && appState !== 'error') && (
-          <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+          <div className={`grid gap-6 ${appState === 'idle' && !runningInExtension ? 'grid-cols-1 lg:grid-cols-5' : 'grid-cols-1'}`}>
 
             {/* Left: record / upload / recording states */}
-            <div className="lg:col-span-3 space-y-4">
-              <h2 className="text-xl font-semibold text-white">Record here</h2>
+            <div className={appState === 'idle' && !runningInExtension ? 'lg:col-span-3 space-y-4' : ''}>
               <RecordingUI />
             </div>
 
-            {/* Right: phone session panel */}
-            {(appState === 'idle') && (
+            {/* Right: phone session panel (web only, not in extension) */}
+            {appState === 'idle' && !runningInExtension && (
               <div className="lg:col-span-2">
                 <div className="rounded-2xl border border-slate-700 p-6 space-y-5 h-full"
                   style={{ backgroundColor: '#0d1f38' }}>
@@ -591,13 +635,10 @@ export default function App() {
                     <Smartphone size={18} style={{ color: '#0891b2' }} />
                     <h2 className="font-semibold text-white">Record on your phone</h2>
                   </div>
-
                   <p className="text-slate-400 text-sm leading-relaxed">
                     If your computer mic is blocked, scan this QR code on your phone.
                     Results will appear here automatically.
                   </p>
-
-                  {/* QR code */}
                   <div className="flex justify-center">
                     {qrDataUrl ? (
                       <img src={qrDataUrl} alt="QR code" className="rounded-xl" width={160} height={160} />
@@ -607,16 +648,12 @@ export default function App() {
                       </div>
                     )}
                   </div>
-
-                  {/* Session code */}
                   <div className="text-center space-y-1">
                     <p className="text-xs text-slate-500">Or open this URL on your phone:</p>
                     <p className="font-mono text-xs text-slate-400 break-all">
                       {window.location.origin}?s=<span style={{ color: '#0891b2' }}>{sessionId}</span>
                     </p>
                   </div>
-
-                  {/* Waiting indicator */}
                   <div className="flex items-center gap-2 justify-center pt-1">
                     <div className="w-2 h-2 rounded-full animate-pulse" style={{ backgroundColor: '#0891b2' }} />
                     <p className="text-xs text-slate-500">Waiting for phone…</p>
