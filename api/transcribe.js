@@ -60,21 +60,42 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: 'Missing audioData or mimeType in request body.' });
   }
 
-  const prompt = `You are a medical transcription assistant. Listen to this audio recording of a clinical consultation. The conversation may be in any language — you MUST translate everything into natural English words. Do NOT transliterate (do not write foreign words phonetically in English letters). Write the actual English meaning of what was said.
+  const prompt = `You are an expert medical scribe AI. Listen to this clinical consultation recording between a doctor and patient. The conversation may be in any language — translate everything into natural English. Do NOT transliterate; write the actual English meaning.
 
-Your task is to:
-1. Transcribe the audio accurately, labeling each speaker turn as "Doctor" or "Patient" based on context clues (tone, vocabulary, questions being asked). If speaker roles cannot be confidently determined, use "Speaker 1" and "Speaker 2".
-2. Identify ICD-10-CM diagnosis codes that are clearly mentioned or reasonably implied by the clinical content. Only return codes well-supported by what was actually said — do not fabricate codes. Return an empty array if none are identifiable.
-3. Suggest relevant CPT (Current Procedural Terminology) codes for procedures, examinations, or treatments discussed or implied — including evaluation and management codes, diagnostic procedures (X-rays, labs), and any surgical or therapeutic procedures mentioned. Only return codes well-supported by the conversation. Return an empty array if none are identifiable. These are clinical suggestions only and must be verified by the physician before billing.
+Your job is NOT to transcribe who said what. Instead, produce a structured clinical note in the style a physician would write in a medical record. Write in third-person clinical language (e.g. "Patient presents with...", "On examination..."). Do not attribute statements to speaker — synthesise them into proper clinical documentation.
 
-Return your response as valid JSON only, with no markdown code fences, no explanation text, nothing outside the JSON. Use this exact structure:
+Extract and document the following:
+
+1. HISTORY
+   - chief_complaint: The main reason for the visit in one sentence.
+   - hpi: History of present illness — onset, duration, character, severity, location, radiation, aggravating/relieving factors, associated symptoms. Write as a clinical paragraph.
+   - past_medical_history: Any past illnesses, surgeries, hospitalisations mentioned. "Not discussed" if none.
+   - medications: Current medications mentioned. "Not discussed" if none.
+   - allergies: Any allergies mentioned. "Not discussed" if none.
+   - social_history: Smoking, alcohol, occupation, relevant lifestyle if mentioned. "Not discussed" if none.
+
+2. EXAMINATION: All physical examination findings the doctor performs or reports. Write as a clinical paragraph. "Not performed/discussed" if no examination was done.
+
+3. ASSESSMENT_AND_PLAN: The doctor's clinical impression, working diagnosis, and management plan (investigations ordered, treatments prescribed, referrals, follow-up). "Not discussed" if absent.
+
+4. ICD-10 CODES: Provide ALL relevant ICD-10-CM codes — primary diagnosis, secondary diagnoses, comorbidities, relevant history codes, symptom codes if diagnosis is not confirmed. For UAE insurance, complete and thorough coding is required. Do not limit to one code.
+
+5. CPT CODES: Provide ALL relevant CPT codes — the E&M visit code at the appropriate complexity level, plus codes for any procedures, diagnostics, injections, or interventions discussed or performed. For UAE insurance, all services must be coded. Do not limit to one code.
+
+Return ONLY valid JSON, no markdown fences, no extra text. Use this exact structure:
 {
-  "transcript": [
-    { "speaker": "Doctor", "text": "..." },
-    { "speaker": "Patient", "text": "..." }
-  ],
+  "history": {
+    "chief_complaint": "...",
+    "hpi": "...",
+    "past_medical_history": "...",
+    "medications": "...",
+    "allergies": "...",
+    "social_history": "..."
+  },
+  "examination": "...",
+  "assessment_and_plan": "...",
   "icd10_codes": [
-    { "code": "E11.9", "description": "Type 2 diabetes mellitus without complications" }
+    { "code": "M54.5", "description": "Low back pain" }
   ],
   "cpt_codes": [
     { "code": "99213", "description": "Office/outpatient visit, established patient, moderate medical decision making" }
@@ -176,11 +197,13 @@ Return your response as valid JSON only, with no markdown code fences, no explan
     }
 
     // Validate shape and normalise
-    const transcript = Array.isArray(result.transcript) ? result.transcript : [];
+    const history = result.history && typeof result.history === 'object' ? result.history : {};
+    const examination = typeof result.examination === 'string' ? result.examination : '';
+    const assessmentAndPlan = typeof result.assessment_and_plan === 'string' ? result.assessment_and_plan : '';
     const icd10Codes = Array.isArray(result.icd10_codes) ? result.icd10_codes : [];
     const cptCodes = Array.isArray(result.cpt_codes) ? result.cpt_codes : [];
 
-    return res.status(200).json({ transcript, icd10_codes: icd10Codes, cpt_codes: cptCodes });
+    return res.status(200).json({ history, examination, assessment_and_plan: assessmentAndPlan, icd10_codes: icd10Codes, cpt_codes: cptCodes });
 
   } catch (err) {
     console.error('Transcription handler error:', err);

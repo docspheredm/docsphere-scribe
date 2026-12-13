@@ -11,7 +11,14 @@ import { isExtensionRuntime, getExtensionConfig, ExtensionConfig } from './servi
 type AppState = 'idle' | 'recording' | 'captured' | 'transcribing' | 'done' | 'error' | 'sent';
 type ViewMode = 'desktop' | 'phone';
 
-interface TranscriptTurn { speaker: string; text: string; }
+interface ClinicalHistory {
+  chief_complaint: string;
+  hpi: string;
+  past_medical_history: string;
+  medications: string;
+  allergies: string;
+  social_history: string;
+}
 interface ICD10Code { code: string; description: string; }
 interface CPTCode { code: string; description: string; }
 
@@ -19,13 +26,18 @@ interface CPTCode { code: string; description: string; }
 
 const LOADING_MESSAGES = [
   'Sending audio to Gemini AI…',
-  'Transcribing conversation…',
-  'Identifying speaker turns…',
-  'Extracting clinical content…',
-  'Looking up ICD-10 codes…',
-  'Suggesting CPT procedure codes…',
+  'Listening to the consultation…',
+  'Extracting clinical history…',
+  'Documenting examination findings…',
+  'Generating ICD-10 codes…',
+  'Generating CPT codes…',
   'Almost there — longer recordings take up to a minute…',
 ];
+
+const EMPTY_HISTORY: ClinicalHistory = {
+  chief_complaint: '', hpi: '', past_medical_history: '',
+  medications: '', allergies: '', social_history: '',
+};
 
 const SESSION_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -44,10 +56,6 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
-function getSpeakerColor(speaker: string): string {
-  const s = speaker.toLowerCase();
-  return (s.includes('doctor') || s.includes('speaker 1')) ? '#0891b2' : '#64748b';
-}
 
 function generateSessionId(): string {
   return Array.from({ length: 9 }, (_, i) =>
@@ -75,13 +83,15 @@ export default function App() {
   const [audioMimeType, setAudioMimeType] = useState('audio/webm');
   const [recordingSeconds, setRecordingSeconds] = useState(0);
 
-  const [transcript, setTranscript] = useState<TranscriptTurn[]>([]);
+  const [history, setHistory] = useState<ClinicalHistory>(EMPTY_HISTORY);
+  const [examination, setExamination] = useState('');
+  const [assessmentAndPlan, setAssessmentAndPlan] = useState('');
   const [icd10Codes, setIcd10Codes] = useState<ICD10Code[]>([]);
   const [cptCodes, setCptCodes] = useState<CPTCode[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [loadingMsgIndex, setLoadingMsgIndex] = useState(0);
 
-  const [transcriptCopied, setTranscriptCopied] = useState(false);
+  const [noteCopied, setNoteCopied] = useState(false);
   const [icdCopied, setIcdCopied] = useState(false);
   const [cptCopied, setCptCopied] = useState(false);
   const [extensionConfig, setExtensionConfig] = useState<ExtensionConfig | null>(null);
@@ -124,9 +134,12 @@ export default function App() {
         const data = await res.json();
         if (data.ready) {
           clearInterval(pollRef.current!);
-          setTranscript(data.transcript || []);
-          setIcd10Codes(data.icd10_codes || []);
-          setCptCodes(data.cpt_codes || []);
+          const pd = data;
+          setHistory(pd.history || EMPTY_HISTORY);
+          setExamination(pd.examination || '');
+          setAssessmentAndPlan(pd.assessment_and_plan || '');
+          setIcd10Codes(pd.icd10_codes || []);
+          setCptCodes(pd.cpt_codes || []);
           setAppState('done');
         }
       } catch { /* network blip — keep polling */ }
@@ -248,11 +261,15 @@ export default function App() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || `Server error ${response.status}`);
 
-      const t = data.transcript || [];
+      const h = data.history || EMPTY_HISTORY;
+      const ex = data.examination || '';
+      const ap = data.assessment_and_plan || '';
       const icd = data.icd10_codes || [];
       const cpt = data.cpt_codes || [];
 
-      setTranscript(t);
+      setHistory(h);
+      setExamination(ex);
+      setAssessmentAndPlan(ap);
       setIcd10Codes(icd);
       setCptCodes(cpt);
 
@@ -262,7 +279,7 @@ export default function App() {
           await fetch('/api/session', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sessionId, transcript: t, icd10_codes: icd, cpt_codes: cpt }),
+            body: JSON.stringify({ sessionId, history: h, examination: ex, assessment_and_plan: ap, icd10_codes: icd, cpt_codes: cpt }),
           });
           setAppState('sent');
         } catch {
@@ -287,11 +304,13 @@ export default function App() {
     setAudioBlob(null);
     setAudioMimeType('audio/webm');
     setRecordingSeconds(0);
-    setTranscript([]);
+    setHistory(EMPTY_HISTORY);
+    setExamination('');
+    setAssessmentAndPlan('');
     setIcd10Codes([]);
     setCptCodes([]);
     setErrorMessage(null);
-    setTranscriptCopied(false);
+    setNoteCopied(false);
     setIcdCopied(false);
     setCptCopied(false);
 
@@ -316,8 +335,25 @@ export default function App() {
     setTimeout(() => setter(false), 2000);
   };
 
-  const copyTranscript = () =>
-    copy(transcript.map(t => `${t.speaker}: ${t.text}`).join('\n\n'), setTranscriptCopied);
+  const copyNote = () => {
+    const lines = [
+      `CHIEF COMPLAINT\n${history.chief_complaint}`,
+      `\nHISTORY OF PRESENT ILLNESS\n${history.hpi}`,
+      history.past_medical_history && history.past_medical_history !== 'Not discussed'
+        ? `\nPAST MEDICAL HISTORY\n${history.past_medical_history}` : '',
+      history.medications && history.medications !== 'Not discussed'
+        ? `\nMEDICATIONS\n${history.medications}` : '',
+      history.allergies && history.allergies !== 'Not discussed'
+        ? `\nALLERGIES\n${history.allergies}` : '',
+      history.social_history && history.social_history !== 'Not discussed'
+        ? `\nSOCIAL HISTORY\n${history.social_history}` : '',
+      examination && examination !== 'Not performed/discussed'
+        ? `\nEXAMINATION\n${examination}` : '',
+      assessmentAndPlan && assessmentAndPlan !== 'Not discussed'
+        ? `\nASSESSMENT & PLAN\n${assessmentAndPlan}` : '',
+    ].filter(Boolean).join('');
+    copy(lines, setNoteCopied);
+  };
   const copyIcd = () =>
     copy(icd10Codes.map(c => `${c.code} — ${c.description}`).join('\n'), setIcdCopied);
   const copyCpt = () =>
@@ -462,13 +498,23 @@ export default function App() {
 
   // ── Results ────────────────────────────────────────────────────────────────
 
+  const NoteField = ({ label, value }: { label: string; value: string }) => {
+    if (!value || value === 'Not discussed' || value === 'Not performed/discussed') return null;
+    return (
+      <div className="border-b border-slate-800 last:border-0 py-4 first:pt-0">
+        <p className="text-xs font-semibold uppercase tracking-widest mb-1.5" style={{ color: '#0891b2' }}>{label}</p>
+        <p className="text-slate-200 text-sm leading-relaxed whitespace-pre-wrap">{value}</p>
+      </div>
+    );
+  };
+
   const ResultsView = ({ showSyncBadge }: { showSyncBadge?: boolean }) => (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-3">
           <CheckCircle2 size={22} style={{ color: '#22c55e' }} />
           <div>
-            <h2 className="text-lg font-semibold text-white">Transcription complete</h2>
+            <h2 className="text-lg font-semibold text-white">Clinical note ready</h2>
             {showSyncBadge && (
               <p className="text-xs text-cyan-400 flex items-center gap-1 mt-0.5">
                 <Send size={11} /> Results also sent to your computer
@@ -483,28 +529,29 @@ export default function App() {
         </button>
       </div>
 
-      {/* Transcript */}
+      {/* Clinical Note */}
       <div className="rounded-2xl border border-slate-700 overflow-hidden" style={{ backgroundColor: '#0d1f38' }}>
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-700">
-          <h3 className="font-semibold text-white">Transcript</h3>
-          <button onClick={copyTranscript}
-            className="flex items-center gap-2 text-sm px-3 py-1.5 rounded-lg"
-            style={{ color: transcriptCopied ? '#22c55e' : '#94a3b8', backgroundColor: '#ffffff08' }}>
-            {transcriptCopied ? <ClipboardCheck size={15} /> : <Clipboard size={15} />}
-            {transcriptCopied ? 'Copied!' : 'Copy text'}
+          <h3 className="font-semibold text-white">Clinical Note</h3>
+          <button onClick={copyNote}
+            className="flex items-center gap-2 text-sm px-3 py-1.5 rounded-lg transition-colors"
+            style={{ color: noteCopied ? '#22c55e' : '#94a3b8', backgroundColor: '#ffffff08' }}>
+            {noteCopied ? <ClipboardCheck size={15} /> : <Clipboard size={15} />}
+            {noteCopied ? 'Copied!' : 'Copy note'}
           </button>
         </div>
-        <div className="p-6 max-h-72 overflow-y-auto space-y-4">
-          {transcript.length === 0 ? (
-            <p className="text-slate-500 italic text-sm">No transcript returned. The audio may contain no speech.</p>
-          ) : transcript.map((turn, i) => (
-            <div key={i} className="flex gap-3">
-              <span className="font-semibold text-sm shrink-0 w-20 pt-0.5" style={{ color: getSpeakerColor(turn.speaker) }}>
-                {turn.speaker}
-              </span>
-              <p className="text-slate-200 text-sm leading-relaxed">{turn.text}</p>
-            </div>
-          ))}
+        <div className="p-6 space-y-0">
+          <NoteField label="Chief Complaint" value={history.chief_complaint} />
+          <NoteField label="History of Present Illness" value={history.hpi} />
+          <NoteField label="Past Medical History" value={history.past_medical_history} />
+          <NoteField label="Medications" value={history.medications} />
+          <NoteField label="Allergies" value={history.allergies} />
+          <NoteField label="Social History" value={history.social_history} />
+          <NoteField label="Examination" value={examination} />
+          <NoteField label="Assessment & Plan" value={assessmentAndPlan} />
+          {!history.chief_complaint && !history.hpi && !examination && (
+            <p className="text-slate-500 italic text-sm">No clinical content could be extracted. The audio may contain no speech.</p>
+          )}
         </div>
       </div>
 
@@ -519,7 +566,7 @@ export default function App() {
       />
 
       <p className="text-center text-xs text-slate-600">
-        This transcript exists only in your browser session. Refresh or close this tab to permanently delete it.
+        This note exists only in your browser session. Refresh or close this tab to permanently delete it.
       </p>
     </div>
   );
@@ -567,7 +614,7 @@ export default function App() {
               </div>
               <div className="text-center">
                 <p className="text-white font-semibold text-lg">Results sent!</p>
-                <p className="text-slate-400 text-sm mt-1">Your computer should now show the transcript and codes.</p>
+                <p className="text-slate-400 text-sm mt-1">Your computer should now show the clinical note and codes.</p>
               </div>
               {/* Also show results on phone */}
               <button onClick={() => setAppState('done')}
