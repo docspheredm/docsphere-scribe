@@ -827,6 +827,9 @@ export default function App() {
                     <div className="w-2 h-2 rounded-full animate-pulse" style={{ backgroundColor: '#0891b2' }} />
                     <p className="text-xs text-slate-500">Waiting for phone…</p>
                   </div>
+                  <p className="text-xs text-slate-600 text-center leading-relaxed pt-1">
+                    Scan once per session. If you close or refresh this browser tab, a new QR code will appear and will need to be scanned again.
+                  </p>
                 </div>
               </div>
             )}
