@@ -324,7 +324,11 @@ export default function App() {
     setIcdCopied(false);
     setCptCopied(false);
 
-    // Keep the same session ID and QR — the phone can re-use the same scan for a new patient
+    // Keep the same session ID and QR — no re-scan needed
+    // But clear the Redis key so stale data isn't immediately re-fetched
+    if (viewMode === 'desktop' && sessionId && !runningInExtension) {
+      fetch(`/api/session?id=${sessionId}`, { method: 'DELETE' }).catch(() => {});
+    }
   };
 
   const handleDocumentUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {

@@ -16,7 +16,7 @@ async function upstash(restUrl, token, command) {
 
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 
   if (req.method === 'OPTIONS') return res.status(200).end();
@@ -46,6 +46,19 @@ export default async function handler(req, res) {
     }
   }
 
+  // DELETE — desktop clears session so old data isn't re-picked-up after New
+  if (req.method === 'DELETE') {
+    const { id } = req.query;
+    if (!id) return res.status(400).json({ error: 'Missing session id' });
+    try {
+      await upstash(restUrl, token, ['DEL', `ds:session:${id}`]);
+      return res.status(200).json({ ok: true });
+    } catch (err) {
+      console.error('Session DELETE error:', err);
+      return res.status(500).json({ error: err.message });
+    }
+  }
+
   // POST — phone saves transcription result
   if (req.method === 'POST') {
     let body = req.body;
@@ -55,11 +68,11 @@ export default async function handler(req, res) {
       }
     }
 
-    const { sessionId, transcript, icd10_codes, cpt_codes } = body;
+    const { sessionId, history, examination, assessment_and_plan, document, icd10_codes, cpt_codes } = body;
     if (!sessionId) return res.status(400).json({ error: 'Missing sessionId' });
 
     try {
-      const value = JSON.stringify({ transcript, icd10_codes, cpt_codes });
+      const value = JSON.stringify({ history, examination, assessment_and_plan, document, icd10_codes, cpt_codes });
       // Store for 2 hours (7200 seconds)
       await upstash(restUrl, token, ['SET', `ds:session:${sessionId}`, value, 'EX', 7200]);
       return res.status(200).json({ ok: true });
