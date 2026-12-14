@@ -54,7 +54,7 @@ export default async function handler(req, res) {
     }
   }
 
-  const { audioData, mimeType, mode = 'consultation' } = body;
+  const { audioData, mimeType, mode = 'consultation', attachments = [] } = body;
 
   if (!audioData || !mimeType) {
     return res.status(400).json({ error: 'Missing audioData or mimeType in request body.' });
@@ -95,6 +95,30 @@ Listen to the dictation and produce a formal medical insurance reply letter. Ext
 - Any supporting information the doctor mentions
 
 Format as a formal medical letter suitable for submission to a UAE insurance company (DHA/DOH/HAAD regulated). Use clear, formal English. Address any specific questions raised in the insurance query.
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "document": "To Whom It May Concern,\\n\\nRe: ...",
+  "icd10_codes": [
+    { "code": "M54.5", "description": "Low back pain" }
+  ]
+}`
+
+  : mode === 'insurance_doc' ? `You are a medical documentation assistant helping a UAE doctor reply to an insurance company.
+
+You have been provided with:
+1. The uploaded insurance query document(s) and/or supporting medical documents (lab results, imaging reports, clinical letters, etc.)
+2. ${audioData ? 'An audio recording from the doctor with additional instructions or dictation.' : 'No additional audio — work from the documents alone.'}
+
+Your tasks:
+- Carefully read all uploaded documents
+- Identify exactly what the insurance company is asking or querying
+- Extract all relevant clinical information from the supporting documents
+- Compose a comprehensive, formal medical reply letter that directly and completely answers the insurance query
+- Reference relevant findings from the supporting documents (lab values, imaging findings, etc.)
+- Include appropriate ICD-10 codes for all diagnoses mentioned
+
+The letter must be suitable for submission to a UAE insurance company (DHA/DOH/HAAD regulated). Use clear formal English. Be specific — directly answer each question the insurer raised.
 
 Return ONLY valid JSON, no markdown fences:
 {
@@ -146,22 +170,21 @@ Return ONLY valid JSON, no markdown fences, no extra text. Use this exact struct
   ]
 }`;
 
+  const attachmentParts = (attachments || []).map(a => ({
+    inlineData: { mimeType: a.mimeType, data: a.data },
+  }));
+
+  const parts = [
+    // Include attachments first so the AI reads them before the audio instructions
+    ...attachmentParts,
+    // Audio (always present)
+    { inlineData: { mimeType, data: audioData } },
+    // Prompt text last
+    { text: prompt },
+  ];
+
   const requestBody = JSON.stringify({
-    contents: [
-      {
-        parts: [
-          {
-            inlineData: {
-              mimeType: mimeType,
-              data: audioData,
-            },
-          },
-          {
-            text: prompt,
-          },
-        ],
-      },
-    ],
+    contents: [{ parts }],
     generationConfig: {
       responseMimeType: 'application/json',
       temperature: 0.1,
@@ -243,7 +266,7 @@ Return ONLY valid JSON, no markdown fences, no extra text. Use this exact struct
     // Validate shape and normalise
     const icd10Codes = Array.isArray(result.icd10_codes) ? result.icd10_codes : [];
 
-    if (mode === 'certificate' || mode === 'insurance') {
+    if (mode === 'certificate' || mode === 'insurance' || mode === 'insurance_doc') {
       const document = typeof result.document === 'string' ? result.document : '';
       return res.status(200).json({ document, icd10_codes: icd10Codes, cpt_codes: [] });
     }

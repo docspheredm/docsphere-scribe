@@ -10,7 +10,8 @@ import { isExtensionRuntime, getExtensionConfig, ExtensionConfig } from './servi
 
 type AppState = 'idle' | 'recording' | 'captured' | 'transcribing' | 'done' | 'error' | 'sent';
 type ViewMode = 'desktop' | 'phone';
-type DictationMode = 'consultation' | 'certificate' | 'insurance';
+type DictationMode = 'consultation' | 'certificate' | 'insurance' | 'insurance_doc';
+interface UploadedFile { name: string; mimeType: string; data: string; }
 
 interface ClinicalHistory {
   chief_complaint: string;
@@ -85,6 +86,7 @@ export default function App() {
   const [recordingSeconds, setRecordingSeconds] = useState(0);
 
   const [dictationMode, setDictationMode] = useState<DictationMode>('consultation');
+  const [uploadedFiles, setUploadedFiles] = useState<UploadedFile[]>([]);
   const [history, setHistory] = useState<ClinicalHistory>(EMPTY_HISTORY);
   const [examination, setExamination] = useState('');
   const [assessmentAndPlan, setAssessmentAndPlan] = useState('');
@@ -259,7 +261,7 @@ export default function App() {
       const response = await fetch(endpoint, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ audioData: base64, mimeType: audioMimeType, mode: dictationMode }),
+        body: JSON.stringify({ audioData: base64, mimeType: audioMimeType, mode: dictationMode, attachments: uploadedFiles }),
       });
 
       const data = await response.json();
@@ -314,6 +316,7 @@ export default function App() {
     setExamination('');
     setAssessmentAndPlan('');
     setDocumentText('');
+    setUploadedFiles([]);
     setIcd10Codes([]);
     setCptCodes([]);
     setErrorMessage(null);
@@ -321,11 +324,22 @@ export default function App() {
     setIcdCopied(false);
     setCptCopied(false);
 
-    if (viewMode === 'desktop' && !runningInExtension) {
-      const id = generateSessionId();
-      setSessionId(id);
-      buildQRDataUrl(id).then(setQrDataUrl).catch(console.error);
-    }
+    // Keep the same session ID and QR — the phone can re-use the same scan for a new patient
+  };
+
+  const handleDocumentUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    const encoded = await Promise.all(files.map(file => new Promise<UploadedFile>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const base64 = (reader.result as string).split(',')[1];
+        resolve({ name: file.name, mimeType: file.type, data: base64 });
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    })));
+    setUploadedFiles(prev => [...prev, ...encoded]);
+    e.target.value = '';
   };
 
   const openSettings = () => {
@@ -412,19 +426,22 @@ export default function App() {
     </div>
   );
 
+  const MODES: { id: DictationMode; label: string; desc: string }[] = [
+    { id: 'consultation',  label: 'Clinical Consultation',   desc: 'History, Exam & Codes' },
+    { id: 'certificate',   label: 'Medical Certificate',     desc: 'Fitness / Leave cert' },
+    { id: 'insurance',     label: 'Insurance Reply',         desc: 'Dictate letter to insurer' },
+    { id: 'insurance_doc', label: 'Insurance Reply + Docs',  desc: 'Upload query & attachments' },
+  ];
+
   const ModeSelector = () => (
     <div className="rounded-2xl border border-slate-700 overflow-hidden mb-4" style={{ backgroundColor: '#0d1f38' }}>
       <div className="px-5 py-3 border-b border-slate-700">
         <p className="text-xs font-semibold uppercase tracking-widest text-slate-400">Dictation Type</p>
       </div>
-      <div className="grid grid-cols-3 gap-0">
-        {([
-          { id: 'consultation', label: 'Clinical Consultation', desc: 'History, Exam & Codes' },
-          { id: 'certificate',  label: 'Medical Certificate',   desc: 'Fitness / Leave cert' },
-          { id: 'insurance',    label: 'Insurance Reply',       desc: 'Letter to insurer' },
-        ] as { id: DictationMode; label: string; desc: string }[]).map((m, i) => (
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-0">
+        {MODES.map((m) => (
           <button key={m.id} onClick={() => setDictationMode(m.id)}
-            className={`p-4 text-left transition-colors border-l first:border-l-0 border-slate-700 ${dictationMode === m.id ? '' : 'hover:bg-white/5'}`}
+            className={`p-4 text-left transition-colors border-l first:border-l-0 border-t sm:border-t-0 border-slate-700 ${dictationMode === m.id ? '' : 'hover:bg-white/5'}`}
             style={dictationMode === m.id ? { backgroundColor: '#0891b215', borderBottom: '2px solid #0891b2' } : {}}>
             <p className={`text-sm font-semibold ${dictationMode === m.id ? 'text-cyan-400' : 'text-slate-300'}`}>{m.label}</p>
             <p className="text-xs text-slate-500 mt-0.5">{m.desc}</p>
@@ -434,11 +451,44 @@ export default function App() {
     </div>
   );
 
+  const DocumentUploadPanel = () => (
+    <div className="rounded-2xl border border-slate-700 overflow-hidden mb-4" style={{ backgroundColor: '#0d1f38' }}>
+      <div className="flex items-center justify-between px-5 py-3 border-b border-slate-700">
+        <p className="text-xs font-semibold uppercase tracking-widest text-slate-400">Insurance Documents</p>
+        <span className="text-xs text-slate-500">PDF, JPG, PNG</span>
+      </div>
+      <div className="p-4 space-y-3">
+        {uploadedFiles.length > 0 && (
+          <div className="space-y-2">
+            {uploadedFiles.map((f, i) => (
+              <div key={i} className="flex items-center justify-between text-sm bg-slate-800 rounded-lg px-3 py-2">
+                <span className="text-slate-200 truncate max-w-xs">{f.name}</span>
+                <button onClick={() => setUploadedFiles(prev => prev.filter((_, j) => j !== i))}
+                  className="text-slate-500 hover:text-red-400 ml-3 shrink-0">✕</button>
+              </div>
+            ))}
+          </div>
+        )}
+        <label className="flex items-center gap-3 p-3 rounded-xl border border-dashed border-slate-600 hover:border-cyan-500 cursor-pointer transition-colors">
+          <Upload size={18} style={{ color: '#0891b2' }} />
+          <span className="text-sm text-slate-400">
+            {uploadedFiles.length === 0 ? 'Upload insurance query letter, lab results, images…' : 'Add more files'}
+          </span>
+          <input type="file" accept="image/*,.pdf" multiple className="hidden" onChange={handleDocumentUpload} />
+        </label>
+        {uploadedFiles.length > 0 && (
+          <p className="text-xs text-slate-500">Then record or upload audio below — dictate any additional instructions or leave silent to let the AI work from the documents alone.</p>
+        )}
+      </div>
+    </div>
+  );
+
   const RecordingUI = () => (
     <>
       {appState === 'idle' && (
         <>
         <ModeSelector />
+        {dictationMode === 'insurance_doc' && <DocumentUploadPanel />}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <button onClick={startRecording}
             className="group p-6 rounded-2xl border border-slate-700 hover:border-cyan-500 transition-all text-left"
@@ -544,6 +594,7 @@ export default function App() {
     consultation: 'Clinical note ready',
     certificate: 'Medical certificate ready',
     insurance: 'Insurance reply ready',
+    insurance_doc: 'Insurance reply ready',
   };
 
   const ResultsView = ({ showSyncBadge }: { showSyncBadge?: boolean }) => (
@@ -574,6 +625,7 @@ export default function App() {
             <h3 className="font-semibold text-white">
               {dictationMode === 'certificate' ? 'Medical Certificate' : 'Insurance Reply Letter'}
             </h3>
+
             <button onClick={() => copy(documentText, setNoteCopied)}
               className="flex items-center gap-2 text-sm px-3 py-1.5 rounded-lg transition-colors"
               style={{ color: noteCopied ? '#22c55e' : '#94a3b8', backgroundColor: '#ffffff08' }}>
