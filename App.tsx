@@ -27,7 +27,7 @@ interface CPTCode { code: string; description: string; }
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 const LOADING_MESSAGES = [
-  'Sending audio to Gemini AI…',
+  'Sending audio for processing…',
   'Listening to the consultation…',
   'Extracting clinical history…',
   'Documenting examination findings…',
