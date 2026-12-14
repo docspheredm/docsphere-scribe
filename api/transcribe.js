@@ -54,13 +54,57 @@ export default async function handler(req, res) {
     }
   }
 
-  const { audioData, mimeType } = body;
+  const { audioData, mimeType, mode = 'consultation' } = body;
 
   if (!audioData || !mimeType) {
     return res.status(400).json({ error: 'Missing audioData or mimeType in request body.' });
   }
 
-  const prompt = `You are an expert medical scribe AI. Listen to this clinical consultation recording between a doctor and patient. The conversation may be in any language — translate everything into natural English. Do NOT transliterate; write the actual English meaning.
+  const prompt = mode === 'certificate' ? `You are a medical documentation assistant. The doctor is dictating a medical certificate. The audio may be in any language — translate everything into natural English. Do NOT transliterate.
+
+Listen to the dictation and produce a properly formatted medical certificate document. Extract:
+- Patient name (if mentioned, else leave as "_______________")
+- Date of examination (if mentioned, else today's date format: ${new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'long', year: 'numeric' })})
+- Clinical findings and diagnosis
+- Fitness status (fit/unfit for work/duties/school etc.)
+- Duration of leave or restrictions (if mentioned)
+- Any specific restrictions or recommendations
+- Doctor's clinical opinion
+
+Format as a clean, professional medical certificate ready to print and sign. Use formal language appropriate for official medical documentation in the UAE.
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "document": "MEDICAL CERTIFICATE\\n\\nDate: ...\\n\\nThis is to certify that...",
+  "icd10_codes": [
+    { "code": "M54.5", "description": "Low back pain" }
+  ]
+}`
+
+  : mode === 'insurance' ? `You are a medical documentation assistant. The doctor is dictating a reply to an insurance company query or claim. The audio may be in any language — translate everything into natural English. Do NOT transliterate.
+
+Listen to the dictation and produce a formal medical insurance reply letter. Extract all clinical information mentioned, including:
+- Reference number or patient name (if mentioned)
+- Reason for the insurance query / what is being addressed
+- Relevant clinical history and presenting complaint
+- Examination findings
+- Diagnosis and ICD-10 codes
+- Treatment provided or recommended
+- Prognosis and expected recovery timeline
+- Medical opinion and direct answers to any insurance questions raised
+- Any supporting information the doctor mentions
+
+Format as a formal medical letter suitable for submission to a UAE insurance company (DHA/DOH/HAAD regulated). Use clear, formal English. Address any specific questions raised in the insurance query.
+
+Return ONLY valid JSON, no markdown fences:
+{
+  "document": "To Whom It May Concern,\\n\\nRe: ...",
+  "icd10_codes": [
+    { "code": "M54.5", "description": "Low back pain" }
+  ]
+}`
+
+  : `You are an expert medical scribe AI. Listen to this clinical consultation recording between a doctor and patient. The conversation may be in any language — translate everything into natural English. Do NOT transliterate; write the actual English meaning.
 
 Your job is NOT to transcribe who said what. Instead, produce a structured clinical note in the style a physician would write in a medical record. Write in third-person clinical language (e.g. "Patient presents with...", "On examination..."). Do not attribute statements to speaker — synthesise them into proper clinical documentation.
 
@@ -197,10 +241,16 @@ Return ONLY valid JSON, no markdown fences, no extra text. Use this exact struct
     }
 
     // Validate shape and normalise
+    const icd10Codes = Array.isArray(result.icd10_codes) ? result.icd10_codes : [];
+
+    if (mode === 'certificate' || mode === 'insurance') {
+      const document = typeof result.document === 'string' ? result.document : '';
+      return res.status(200).json({ document, icd10_codes: icd10Codes, cpt_codes: [] });
+    }
+
     const history = result.history && typeof result.history === 'object' ? result.history : {};
     const examination = typeof result.examination === 'string' ? result.examination : '';
     const assessmentAndPlan = typeof result.assessment_and_plan === 'string' ? result.assessment_and_plan : '';
-    const icd10Codes = Array.isArray(result.icd10_codes) ? result.icd10_codes : [];
     const cptCodes = Array.isArray(result.cpt_codes) ? result.cpt_codes : [];
 
     return res.status(200).json({ history, examination, assessment_and_plan: assessmentAndPlan, icd10_codes: icd10Codes, cpt_codes: cptCodes });

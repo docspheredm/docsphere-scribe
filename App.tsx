@@ -10,6 +10,7 @@ import { isExtensionRuntime, getExtensionConfig, ExtensionConfig } from './servi
 
 type AppState = 'idle' | 'recording' | 'captured' | 'transcribing' | 'done' | 'error' | 'sent';
 type ViewMode = 'desktop' | 'phone';
+type DictationMode = 'consultation' | 'certificate' | 'insurance';
 
 interface ClinicalHistory {
   chief_complaint: string;
@@ -83,9 +84,11 @@ export default function App() {
   const [audioMimeType, setAudioMimeType] = useState('audio/webm');
   const [recordingSeconds, setRecordingSeconds] = useState(0);
 
+  const [dictationMode, setDictationMode] = useState<DictationMode>('consultation');
   const [history, setHistory] = useState<ClinicalHistory>(EMPTY_HISTORY);
   const [examination, setExamination] = useState('');
   const [assessmentAndPlan, setAssessmentAndPlan] = useState('');
+  const [documentText, setDocumentText] = useState('');
   const [icd10Codes, setIcd10Codes] = useState<ICD10Code[]>([]);
   const [cptCodes, setCptCodes] = useState<CPTCode[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -138,6 +141,7 @@ export default function App() {
           setHistory(pd.history || EMPTY_HISTORY);
           setExamination(pd.examination || '');
           setAssessmentAndPlan(pd.assessment_and_plan || '');
+          setDocumentText(pd.document || '');
           setIcd10Codes(pd.icd10_codes || []);
           setCptCodes(pd.cpt_codes || []);
           setAppState('done');
@@ -255,7 +259,7 @@ export default function App() {
       const response = await fetch(endpoint, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ audioData: base64, mimeType: audioMimeType }),
+        body: JSON.stringify({ audioData: base64, mimeType: audioMimeType, mode: dictationMode }),
       });
 
       const data = await response.json();
@@ -264,12 +268,14 @@ export default function App() {
       const h = data.history || EMPTY_HISTORY;
       const ex = data.examination || '';
       const ap = data.assessment_and_plan || '';
+      const doc = data.document || '';
       const icd = data.icd10_codes || [];
       const cpt = data.cpt_codes || [];
 
       setHistory(h);
       setExamination(ex);
       setAssessmentAndPlan(ap);
+      setDocumentText(doc);
       setIcd10Codes(icd);
       setCptCodes(cpt);
 
@@ -279,7 +285,7 @@ export default function App() {
           await fetch('/api/session', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sessionId, history: h, examination: ex, assessment_and_plan: ap, icd10_codes: icd, cpt_codes: cpt }),
+            body: JSON.stringify({ sessionId, history: h, examination: ex, assessment_and_plan: ap, document: doc, icd10_codes: icd, cpt_codes: cpt }),
           });
           setAppState('sent');
         } catch {
@@ -307,6 +313,7 @@ export default function App() {
     setHistory(EMPTY_HISTORY);
     setExamination('');
     setAssessmentAndPlan('');
+    setDocumentText('');
     setIcd10Codes([]);
     setCptCodes([]);
     setErrorMessage(null);
@@ -405,9 +412,33 @@ export default function App() {
     </div>
   );
 
+  const ModeSelector = () => (
+    <div className="rounded-2xl border border-slate-700 overflow-hidden mb-4" style={{ backgroundColor: '#0d1f38' }}>
+      <div className="px-5 py-3 border-b border-slate-700">
+        <p className="text-xs font-semibold uppercase tracking-widest text-slate-400">Dictation Type</p>
+      </div>
+      <div className="grid grid-cols-3 gap-0">
+        {([
+          { id: 'consultation', label: 'Clinical Consultation', desc: 'History, Exam & Codes' },
+          { id: 'certificate',  label: 'Medical Certificate',   desc: 'Fitness / Leave cert' },
+          { id: 'insurance',    label: 'Insurance Reply',       desc: 'Letter to insurer' },
+        ] as { id: DictationMode; label: string; desc: string }[]).map((m, i) => (
+          <button key={m.id} onClick={() => setDictationMode(m.id)}
+            className={`p-4 text-left transition-colors border-l first:border-l-0 border-slate-700 ${dictationMode === m.id ? '' : 'hover:bg-white/5'}`}
+            style={dictationMode === m.id ? { backgroundColor: '#0891b215', borderBottom: '2px solid #0891b2' } : {}}>
+            <p className={`text-sm font-semibold ${dictationMode === m.id ? 'text-cyan-400' : 'text-slate-300'}`}>{m.label}</p>
+            <p className="text-xs text-slate-500 mt-0.5">{m.desc}</p>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+
   const RecordingUI = () => (
     <>
       {appState === 'idle' && (
+        <>
+        <ModeSelector />
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <button onClick={startRecording}
             className="group p-6 rounded-2xl border border-slate-700 hover:border-cyan-500 transition-all text-left"
@@ -431,6 +462,7 @@ export default function App() {
             <input type="file" accept="audio/*" className="hidden" onChange={handleFileUpload} />
           </label>
         </div>
+        </>
       )}
 
       {appState === 'recording' && (
@@ -508,13 +540,19 @@ export default function App() {
     );
   };
 
+  const modeLabel: Record<DictationMode, string> = {
+    consultation: 'Clinical note ready',
+    certificate: 'Medical certificate ready',
+    insurance: 'Insurance reply ready',
+  };
+
   const ResultsView = ({ showSyncBadge }: { showSyncBadge?: boolean }) => (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-3">
           <CheckCircle2 size={22} style={{ color: '#22c55e' }} />
           <div>
-            <h2 className="text-lg font-semibold text-white">Clinical note ready</h2>
+            <h2 className="text-lg font-semibold text-white">{modeLabel[dictationMode]}</h2>
             {showSyncBadge && (
               <p className="text-xs text-cyan-400 flex items-center gap-1 mt-0.5">
                 <Send size={11} /> Results also sent to your computer
@@ -529,44 +567,72 @@ export default function App() {
         </button>
       </div>
 
-      {/* Clinical Note */}
-      <div className="rounded-2xl border border-slate-700 overflow-hidden" style={{ backgroundColor: '#0d1f38' }}>
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-700">
-          <h3 className="font-semibold text-white">Clinical Note</h3>
-          <button onClick={copyNote}
-            className="flex items-center gap-2 text-sm px-3 py-1.5 rounded-lg transition-colors"
-            style={{ color: noteCopied ? '#22c55e' : '#94a3b8', backgroundColor: '#ffffff08' }}>
-            {noteCopied ? <ClipboardCheck size={15} /> : <Clipboard size={15} />}
-            {noteCopied ? 'Copied!' : 'Copy note'}
-          </button>
+      {/* Document view for certificate / insurance */}
+      {dictationMode !== 'consultation' && (
+        <div className="rounded-2xl border border-slate-700 overflow-hidden" style={{ backgroundColor: '#0d1f38' }}>
+          <div className="flex items-center justify-between px-6 py-4 border-b border-slate-700">
+            <h3 className="font-semibold text-white">
+              {dictationMode === 'certificate' ? 'Medical Certificate' : 'Insurance Reply Letter'}
+            </h3>
+            <button onClick={() => copy(documentText, setNoteCopied)}
+              className="flex items-center gap-2 text-sm px-3 py-1.5 rounded-lg transition-colors"
+              style={{ color: noteCopied ? '#22c55e' : '#94a3b8', backgroundColor: '#ffffff08' }}>
+              {noteCopied ? <ClipboardCheck size={15} /> : <Clipboard size={15} />}
+              {noteCopied ? 'Copied!' : 'Copy'}
+            </button>
+          </div>
+          <div className="p-6">
+            {documentText ? (
+              <pre className="text-slate-200 text-sm leading-relaxed whitespace-pre-wrap font-sans">{documentText}</pre>
+            ) : (
+              <p className="text-slate-500 italic text-sm">No document could be generated. The audio may contain no speech.</p>
+            )}
+          </div>
         </div>
-        <div className="p-6 space-y-0">
-          <NoteField label="Chief Complaint" value={history.chief_complaint} />
-          <NoteField label="History of Present Illness" value={history.hpi} />
-          <NoteField label="Past Medical History" value={history.past_medical_history} />
-          <NoteField label="Medications" value={history.medications} />
-          <NoteField label="Allergies" value={history.allergies} />
-          <NoteField label="Social History" value={history.social_history} />
-          <NoteField label="Examination" value={examination} />
-          <NoteField label="Assessment & Plan" value={assessmentAndPlan} />
-          {!history.chief_complaint && !history.hpi && !examination && (
-            <p className="text-slate-500 italic text-sm">No clinical content could be extracted. The audio may contain no speech.</p>
-          )}
+      )}
+
+      {/* Clinical Note view for consultation */}
+      {dictationMode === 'consultation' && (
+        <div className="rounded-2xl border border-slate-700 overflow-hidden" style={{ backgroundColor: '#0d1f38' }}>
+          <div className="flex items-center justify-between px-6 py-4 border-b border-slate-700">
+            <h3 className="font-semibold text-white">Clinical Note</h3>
+            <button onClick={copyNote}
+              className="flex items-center gap-2 text-sm px-3 py-1.5 rounded-lg transition-colors"
+              style={{ color: noteCopied ? '#22c55e' : '#94a3b8', backgroundColor: '#ffffff08' }}>
+              {noteCopied ? <ClipboardCheck size={15} /> : <Clipboard size={15} />}
+              {noteCopied ? 'Copied!' : 'Copy note'}
+            </button>
+          </div>
+          <div className="p-6 space-y-0">
+            <NoteField label="Chief Complaint" value={history.chief_complaint} />
+            <NoteField label="History of Present Illness" value={history.hpi} />
+            <NoteField label="Past Medical History" value={history.past_medical_history} />
+            <NoteField label="Medications" value={history.medications} />
+            <NoteField label="Allergies" value={history.allergies} />
+            <NoteField label="Social History" value={history.social_history} />
+            <NoteField label="Examination" value={examination} />
+            <NoteField label="Assessment & Plan" value={assessmentAndPlan} />
+            {!history.chief_complaint && !history.hpi && !examination && (
+              <p className="text-slate-500 italic text-sm">No clinical content could be extracted. The audio may contain no speech.</p>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       <CodeSection title="ICD-10 Codes" codes={icd10Codes} copied={icdCopied} onCopy={copyIcd} />
 
-      <CodeSection
-        title="CPT Codes"
-        codes={cptCodes}
-        copied={cptCopied}
-        onCopy={copyCpt}
-        disclaimer="Suggested only — verify before billing"
-      />
+      {dictationMode === 'consultation' && (
+        <CodeSection
+          title="CPT Codes"
+          codes={cptCodes}
+          copied={cptCopied}
+          onCopy={copyCpt}
+          disclaimer="Suggested only — verify before billing"
+        />
+      )}
 
       <p className="text-center text-xs text-slate-600">
-        This note exists only in your browser session. Refresh or close this tab to permanently delete it.
+        This document exists only in your browser session. Refresh or close this tab to permanently delete it.
       </p>
     </div>
   );
