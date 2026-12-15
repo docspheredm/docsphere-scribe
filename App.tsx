@@ -737,10 +737,24 @@ export default function App() {
               </div>
               <div className="text-center">
                 <p className="text-white font-semibold text-lg">Results sent!</p>
-                <p className="text-slate-400 text-sm mt-1">Your computer should now show the clinical note and codes.</p>
+                <p className="text-slate-400 text-sm mt-1">The computer should show the results automatically.</p>
+                <p className="text-slate-500 text-xs mt-1">If the computer was refreshed, resend below.</p>
               </div>
+              <button onClick={async () => {
+                try {
+                  await fetch('/api/session', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ sessionId, history, examination, assessment_and_plan: assessmentAndPlan, document: documentText, icd10_codes: icd10Codes, cpt_codes: cptCodes }),
+                  });
+                } catch { /* ignore */ }
+              }}
+                className="flex items-center gap-2 px-5 py-3 rounded-xl font-semibold border border-slate-600 text-slate-200"
+                style={{ backgroundColor: '#0d1f38' }}>
+                <Send size={16} /> Resend to Computer
+              </button>
               <button onClick={clearSession}
-                className="flex items-center gap-2 px-5 py-3 rounded-xl font-semibold text-white mt-2"
+                className="flex items-center gap-2 px-5 py-3 rounded-xl font-semibold text-white"
                 style={{ backgroundColor: '#0891b2' }}>
                 <RotateCcw size={16} /> Record Next Patient
               </button>
