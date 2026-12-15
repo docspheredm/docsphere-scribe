@@ -129,30 +129,31 @@ export default function App() {
   }, [runningInExtension]);
 
   // ── Desktop polling for phone results ─────────────────────────────────────
+  // Poll continuously (not just when idle) so new patient results are picked
+  // up even while the doctor is still viewing the previous patient's results.
 
   useEffect(() => {
-    if (viewMode !== 'desktop' || appState !== 'idle' || !sessionId || runningInExtension) return;
+    if (viewMode !== 'desktop' || !sessionId || runningInExtension) return;
 
     pollRef.current = window.setInterval(async () => {
       try {
         const res = await fetch(`/api/session?id=${sessionId}`);
         const data = await res.json();
         if (data.ready) {
-          clearInterval(pollRef.current!);
-          const pd = data;
-          setHistory(pd.history || EMPTY_HISTORY);
-          setExamination(pd.examination || '');
-          setAssessmentAndPlan(pd.assessment_and_plan || '');
-          setDocumentText(pd.document || '');
-          setIcd10Codes(pd.icd10_codes || []);
-          setCptCodes(pd.cpt_codes || []);
+          // Don't clearInterval — keep polling so next patient's results are picked up automatically
+          setHistory(data.history || EMPTY_HISTORY);
+          setExamination(data.examination || '');
+          setAssessmentAndPlan(data.assessment_and_plan || '');
+          setDocumentText(data.document || '');
+          setIcd10Codes(data.icd10_codes || []);
+          setCptCodes(data.cpt_codes || []);
           setAppState('done');
         }
       } catch { /* network blip — keep polling */ }
     }, 3000);
 
     return () => { if (pollRef.current) clearInterval(pollRef.current); };
-  }, [viewMode, appState, sessionId, runningInExtension]);
+  }, [viewMode, sessionId, runningInExtension]);
 
   // ── Loading message cycle ──────────────────────────────────────────────────
 
@@ -738,10 +739,14 @@ export default function App() {
                 <p className="text-white font-semibold text-lg">Results sent!</p>
                 <p className="text-slate-400 text-sm mt-1">Your computer should now show the clinical note and codes.</p>
               </div>
-              {/* Also show results on phone */}
+              <button onClick={clearSession}
+                className="flex items-center gap-2 px-5 py-3 rounded-xl font-semibold text-white mt-2"
+                style={{ backgroundColor: '#0891b2' }}>
+                <RotateCcw size={16} /> Record Next Patient
+              </button>
               <button onClick={() => setAppState('done')}
-                className="text-sm text-slate-400 underline mt-2">
-                View results on this phone too
+                className="text-xs text-slate-500 underline">
+                View results on this phone
               </button>
             </div>
           ) : appState === 'done' ? (
