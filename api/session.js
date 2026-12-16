@@ -30,9 +30,20 @@ export default async function handler(req, res) {
     });
   }
 
-  // GET — desktop polls for session result
+  // GET — desktop polls for session result; phone checks heartbeat
   if (req.method === 'GET') {
-    const { id } = req.query;
+    const { id, alive } = req.query;
+
+    // Phone heartbeat check: ?alive=SESSION_ID
+    if (alive) {
+      try {
+        const { result } = await upstash(restUrl, token, ['GET', `ds:alive:${alive}`]);
+        return res.status(200).json({ alive: !!result });
+      } catch (err) {
+        return res.status(200).json({ alive: false });
+      }
+    }
+
     if (!id) return res.status(400).json({ error: 'Missing session id' });
 
     try {
@@ -68,13 +79,25 @@ export default async function handler(req, res) {
       }
     }
 
-    const { sessionId, history, examination, assessment_and_plan, document, icd10_codes, cpt_codes } = body;
+    const { sessionId, heartbeat, history, examination, assessment_and_plan, document, icd10_codes, cpt_codes } = body;
     if (!sessionId) return res.status(400).json({ error: 'Missing sessionId' });
+
+    // Desktop heartbeat — just refresh the alive key, don't touch session data
+    if (heartbeat) {
+      try {
+        await upstash(restUrl, token, ['SET', `ds:alive:${sessionId}`, '1', 'EX', 30]);
+        return res.status(200).json({ ok: true });
+      } catch (err) {
+        return res.status(200).json({ ok: false });
+      }
+    }
 
     try {
       const value = JSON.stringify({ history, examination, assessment_and_plan, document, icd10_codes, cpt_codes });
       // Store for 2 hours (7200 seconds)
       await upstash(restUrl, token, ['SET', `ds:session:${sessionId}`, value, 'EX', 7200]);
+      // Also refresh the alive key so phone knows this session is active
+      await upstash(restUrl, token, ['SET', `ds:alive:${sessionId}`, '1', 'EX', 30]);
       return res.status(200).json({ ok: true });
     } catch (err) {
       console.error('Session POST error:', err);

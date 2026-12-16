@@ -87,6 +87,7 @@ export default function App() {
 
   const [dictationMode, setDictationMode] = useState<DictationMode>('consultation');
   const [uploadedFiles, setUploadedFiles] = useState<UploadedFile[]>([]);
+  const [desktopGone, setDesktopGone] = useState(false);
   const [history, setHistory] = useState<ClinicalHistory>(EMPTY_HISTORY);
   const [examination, setExamination] = useState('');
   const [assessmentAndPlan, setAssessmentAndPlan] = useState('');
@@ -154,6 +155,37 @@ export default function App() {
 
     return () => { if (pollRef.current) clearInterval(pollRef.current); };
   }, [viewMode, sessionId, runningInExtension]);
+
+  // ── Desktop heartbeat — lets phone detect if desktop session changed ────────
+
+  useEffect(() => {
+    if (viewMode !== 'desktop' || !sessionId || runningInExtension) return;
+    const ping = () => fetch('/api/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId, heartbeat: true }),
+    }).catch(() => {});
+    ping(); // immediate ping on mount
+    const hb = window.setInterval(ping, 20000);
+    return () => clearInterval(hb);
+  }, [viewMode, sessionId, runningInExtension]);
+
+  // ── Phone heartbeat check — detects if desktop was refreshed ────────────────
+
+  useEffect(() => {
+    if (viewMode !== 'phone' || !sessionId || appState !== 'sent') return;
+    setDesktopGone(false);
+    const check = async () => {
+      try {
+        const res = await fetch(`/api/session?alive=${sessionId}`);
+        const data = await res.json();
+        setDesktopGone(!data.alive);
+      } catch { /* ignore */ }
+    };
+    check();
+    const hb = window.setInterval(check, 10000);
+    return () => clearInterval(hb);
+  }, [viewMode, sessionId, appState]);
 
   // ── Loading message cycle ──────────────────────────────────────────────────
 
@@ -738,8 +770,13 @@ export default function App() {
               <div className="text-center">
                 <p className="text-white font-semibold text-lg">Results sent!</p>
                 <p className="text-slate-400 text-sm mt-1">The computer should show the results automatically.</p>
-                <p className="text-slate-500 text-xs mt-1">If the computer was refreshed, resend below.</p>
               </div>
+              {desktopGone && (
+                <div className="w-full rounded-xl border border-amber-500/40 px-4 py-3 text-center" style={{ backgroundColor: '#78350f20' }}>
+                  <p className="text-amber-400 text-sm font-semibold">⚠️ Computer session has changed</p>
+                  <p className="text-amber-300/70 text-xs mt-1">The browser on the computer was closed or refreshed. Please rescan the new QR code, then tap Resend below.</p>
+                </div>
+              )}
               <button onClick={async () => {
                 try {
                   await fetch('/api/session', {
