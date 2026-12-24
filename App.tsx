@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import QRCode from 'qrcode';
 import {
   Mic, Upload, Square, FileAudio, Clipboard, ClipboardCheck,
-  RotateCcw, AlertCircle, CheckCircle2, Loader2, Smartphone, Send, Settings,
+  RotateCcw, AlertCircle, CheckCircle2, Loader2, Smartphone, Send, Settings, X, FileText,
 } from 'lucide-react';
 import { isExtensionRuntime, getExtensionConfig, ExtensionConfig } from './services/extensionConfig';
 
@@ -12,6 +12,7 @@ type AppState = 'idle' | 'recording' | 'captured' | 'transcribing' | 'done' | 'e
 type ViewMode = 'desktop' | 'phone';
 type DictationMode = 'consultation' | 'certificate' | 'insurance' | 'insurance_doc';
 interface UploadedFile { name: string; mimeType: string; data: string; }
+type MicTarget = 'request' | 'dictation';
 
 interface ClinicalHistory {
   chief_complaint: string;
@@ -36,6 +37,26 @@ const LOADING_MESSAGES = [
   'Almost there — longer recordings take up to a minute…',
 ];
 
+const INSURANCE_LOADING_MESSAGES = [
+  'Reading your request and documents…',
+  'Working out what the insurer needs…',
+  'Drafting the letter…',
+  'Suggesting ICD-10 and CPT codes…',
+  'Almost there — this can take up to a minute…',
+];
+
+const REQUEST_EXAMPLES = [
+  'Justification for MRI',
+  'Justification for surgical management',
+  'Reply to claim rejection',
+  'Request for pre-authorisation',
+];
+
+const MAX_ATTACHMENTS = 10;
+// Vercel rejects request bodies over 4.5 MB; stay under it with room for the text fields.
+const MAX_ATTACHMENT_BASE64_CHARS = 3_300_000;
+const MAX_IMAGE_DIMENSION = 1800;
+
 const EMPTY_HISTORY: ClinicalHistory = {
   chief_complaint: '', hpi: '', past_medical_history: '',
   medications: '', allergies: '', social_history: '',
@@ -58,6 +79,31 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+
+function joinText(prev: string, add: string, separator: string): string {
+  return prev.trim() ? `${prev.trimEnd()}${separator}${add}` : add;
+}
+
+// Downscale + re-encode screenshots so several fit under the upload limit; fall back to the original bytes.
+async function imageToUploaded(file: Blob, name: string): Promise<UploadedFile> {
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, MAX_IMAGE_DIMENSION / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas unavailable');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+    return { name: name.replace(/\.[^.]+$/, '') + '.jpg', mimeType: 'image/jpeg', data: dataUrl.split(',')[1] };
+  } catch {
+    return { name, mimeType: file.type || 'image/png', data: await blobToBase64(file) };
+  }
+}
 
 function generateSessionId(): string {
   return Array.from({ length: 9 }, (_, i) =>
@@ -88,6 +134,19 @@ export default function App() {
   const [dictationMode, setDictationMode] = useState<DictationMode>('consultation');
   const [uploadedFiles, setUploadedFiles] = useState<UploadedFile[]>([]);
   const [desktopGone, setDesktopGone] = useState(false);
+
+  // Insurance workspace (desktop) + phone dictation
+  const [insRequest, setInsRequest] = useState('');
+  const [insPasted, setInsPasted] = useState('');
+  const [insDictation, setInsDictation] = useState('');
+  const [insError, setInsError] = useState<string | null>(null);
+  const [phoneDictation, setPhoneDictation] = useState('');
+  const [dictationSendFailed, setDictationSendFailed] = useState(false);
+  const [micTarget, setMicTarget] = useState<MicTarget | null>(null);
+  const [micPhase, setMicPhase] = useState<'idle' | 'recording' | 'processing'>('idle');
+  const [micSeconds, setMicSeconds] = useState(0);
+  const [micError, setMicError] = useState<string | null>(null);
+
   const [history, setHistory] = useState<ClinicalHistory>(EMPTY_HISTORY);
   const [examination, setExamination] = useState('');
   const [assessmentAndPlan, setAssessmentAndPlan] = useState('');
@@ -109,6 +168,12 @@ export default function App() {
   const timerRef = useRef<number | null>(null);
   const loadingRef = useRef<number | null>(null);
   const pollRef = useRef<number | null>(null);
+  const micRecorderRef = useRef<MediaRecorder | null>(null);
+  const micChunksRef = useRef<Blob[]>([]);
+  const micTimerRef = useRef<number | null>(null);
+  const pullingDictationRef = useRef(false);
+
+  const loadingMessages = dictationMode === 'insurance_doc' ? INSURANCE_LOADING_MESSAGES : LOADING_MESSAGES;
 
   // ── Mount: load extension config + detect phone mode ──────────────────────
 
@@ -142,6 +207,8 @@ export default function App() {
         const data = await res.json();
         if (data.ready) {
           // Don't clearInterval — keep polling so next patient's results are picked up automatically
+          // Show the result the way the phone produced it, whatever mode this screen was in
+          setDictationMode((data.mode as DictationMode) || 'consultation');
           setHistory(data.history || EMPTY_HISTORY);
           setExamination(data.examination || '');
           setAssessmentAndPlan(data.assessment_and_plan || '');
@@ -155,6 +222,35 @@ export default function App() {
 
     return () => { if (pollRef.current) clearInterval(pollRef.current); };
   }, [viewMode, sessionId, runningInExtension]);
+
+  // ── Desktop pulls dictation typed/spoken on the phone ──────────────────────
+  // Only while the workspace is showing, so a chunk for the next patient waits
+  // in Redis rather than being wiped when the doctor clicks New.
+
+  useEffect(() => {
+    if (viewMode !== 'desktop' || !sessionId || runningInExtension) return;
+    if (dictationMode !== 'insurance_doc' || appState !== 'idle') return;
+
+    const pull = async () => {
+      if (pullingDictationRef.current) return;
+      pullingDictationRef.current = true;
+      try {
+        const res = await fetch(`/api/session?dict=${sessionId}`);
+        const data = await res.json();
+        const chunks: string[] = Array.isArray(data.chunks) ? data.chunks : [];
+        if (chunks.length === 0) return;
+        // Acknowledge first: if this fails nothing is appended, so a retry can't duplicate text
+        const ack = await fetch(`/api/session?dict=${sessionId}&consumed=${chunks.length}`, { method: 'DELETE' });
+        if (!ack.ok) return;
+        setInsDictation(prev => chunks.reduce((acc, c) => joinText(acc, c, '\n\n'), prev));
+      } catch { /* network blip — try again next tick */ }
+      finally { pullingDictationRef.current = false; }
+    };
+
+    pull();
+    const t = window.setInterval(pull, 3000);
+    return () => clearInterval(t);
+  }, [viewMode, sessionId, runningInExtension, dictationMode, appState]);
 
   // ── Desktop heartbeat — lets phone detect if desktop session changed ────────
 
@@ -193,7 +289,7 @@ export default function App() {
     if (appState === 'transcribing') {
       setLoadingMsgIndex(0);
       loadingRef.current = window.setInterval(() => {
-        setLoadingMsgIndex(i => (i + 1) % LOADING_MESSAGES.length);
+        setLoadingMsgIndex(i => (i + 1) % loadingMessages.length);
       }, 3500);
     } else {
       if (loadingRef.current) clearInterval(loadingRef.current);
@@ -260,6 +356,30 @@ export default function App() {
 
   // ── Transcribe ─────────────────────────────────────────────────────────────
 
+  const apiTarget = () => {
+    const endpoint = runningInExtension && extensionConfig
+      ? `${extensionConfig.apiBaseUrl}/api/transcribe`
+      : '/api/transcribe';
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (runningInExtension && extensionConfig?.accessCode) {
+      headers['X-Access-Code'] = extensionConfig.accessCode;
+    }
+    return { endpoint, headers };
+  };
+
+  const postDictationToDesktop = async (text: string): Promise<boolean> => {
+    try {
+      const res = await fetch('/api/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId, dictation: text }),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  };
+
   const transcribe = async () => {
     if (!audioBlob) return;
 
@@ -272,6 +392,9 @@ export default function App() {
     setAppState('transcribing');
     setErrorMessage(null);
 
+    // In the Insurance + Docs mode a recording is only dictation: it becomes text for the workspace
+    const dictateOnly = dictationMode === 'insurance_doc';
+
     try {
       const base64 = await blobToBase64(audioBlob);
 
@@ -283,22 +406,31 @@ export default function App() {
         );
       }
 
-      const endpoint = runningInExtension && extensionConfig
-        ? `${extensionConfig.apiBaseUrl}/api/transcribe`
-        : '/api/transcribe';
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (runningInExtension && extensionConfig?.accessCode) {
-        headers['X-Access-Code'] = extensionConfig.accessCode;
-      }
+      const { endpoint, headers } = apiTarget();
 
       const response = await fetch(endpoint, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ audioData: base64, mimeType: audioMimeType, mode: dictationMode, attachments: uploadedFiles }),
+        body: JSON.stringify({ audioData: base64, mimeType: audioMimeType, mode: dictateOnly ? 'dictate' : dictationMode }),
       });
 
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || `Server error ${response.status}`);
+
+      if (dictateOnly) {
+        const text = String(data.text || '').trim();
+        if (!text) throw new Error('No speech was detected in that recording. Please try again.');
+        if (viewMode === 'phone' && sessionId) {
+          setPhoneDictation(text);
+          setDictationSendFailed(!(await postDictationToDesktop(text)));
+          setAppState('sent');
+        } else {
+          setInsDictation(prev => joinText(prev, text, '\n\n'));
+          setAudioBlob(null);
+          setAppState('idle');
+        }
+        return;
+      }
 
       const h = data.history || EMPTY_HISTORY;
       const ex = data.examination || '';
@@ -317,11 +449,12 @@ export default function App() {
       // If on phone, push results to desktop session
       if (viewMode === 'phone' && sessionId) {
         try {
-          await fetch('/api/session', {
+          const sync = await fetch('/api/session', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sessionId, history: h, examination: ex, assessment_and_plan: ap, document: doc, icd10_codes: icd, cpt_codes: cpt }),
+            body: JSON.stringify({ sessionId, mode: dictationMode, history: h, examination: ex, assessment_and_plan: ap, document: doc, icd10_codes: icd, cpt_codes: cpt }),
           });
+          if (!sync.ok) throw new Error(`Session sync failed (${sync.status})`);
           setAppState('sent');
         } catch {
           // Session sync failed — still show results locally
@@ -350,6 +483,13 @@ export default function App() {
     setAssessmentAndPlan('');
     setDocumentText('');
     setUploadedFiles([]);
+    setInsRequest('');
+    setInsPasted('');
+    setInsDictation('');
+    setInsError(null);
+    setMicError(null);
+    setPhoneDictation('');
+    setDictationSendFailed(false);
     setIcd10Codes([]);
     setCptCodes([]);
     setErrorMessage(null);
@@ -364,19 +504,155 @@ export default function App() {
     }
   };
 
-  const handleDocumentUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []);
-    const encoded = await Promise.all(files.map(file => new Promise<UploadedFile>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const base64 = (reader.result as string).split(',')[1];
-        resolve({ name: file.name, mimeType: file.type, data: base64 });
+  // ── Insurance workspace: attachments, paste, dictation, generate ───────────
+
+  const attachmentChars = uploadedFiles.reduce((n, f) => n + f.data.length, 0);
+  const attachmentsTooLarge = attachmentChars > MAX_ATTACHMENT_BASE64_CHARS;
+
+  const addAttachments = async (files: File[]) => {
+    setInsError(null);
+    const accepted = files.filter(f => f.type.startsWith('image/') || f.type === 'application/pdf');
+    if (accepted.length < files.length) {
+      setInsError('Only images and PDFs can be attached. Paste other documents as text into the text box.');
+    }
+    const room = MAX_ATTACHMENTS - uploadedFiles.length;
+    if (accepted.length > room) {
+      setInsError(`You can attach up to ${MAX_ATTACHMENTS} files.`);
+    }
+    const encoded: UploadedFile[] = [];
+    for (const f of accepted.slice(0, Math.max(room, 0))) {
+      const generic = !f.name || /^image\.\w+$/i.test(f.name);
+      const name = generic ? `screenshot-${uploadedFiles.length + encoded.length + 1}.png` : f.name;
+      encoded.push(f.type === 'application/pdf'
+        ? { name, mimeType: f.type, data: await blobToBase64(f) }
+        : await imageToUploaded(f, name));
+    }
+    if (encoded.length) setUploadedFiles(prev => [...prev, ...encoded]);
+  };
+
+  // Snipping Tool / Win+Shift+S / Cmd+Ctrl+Shift+4 put an image on the clipboard: Ctrl/Cmd+V anywhere in the workspace attaches it.
+  const handleWorkspacePaste = (e: React.ClipboardEvent) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const images = items
+      .filter(i => i.kind === 'file' && i.type.startsWith('image/'))
+      .map(i => i.getAsFile())
+      .filter((f): f is File => !!f);
+    if (images.length === 0) return;
+    // Copying cells/rich text can put both text and a picture on the clipboard — keep the text in text boxes
+    const hasText = items.some(i => i.kind === 'string' && i.type === 'text/plain');
+    const inTextBox = (e.target as HTMLElement).tagName === 'TEXTAREA';
+    if (hasText && inTextBox) return;
+    e.preventDefault();
+    addAttachments(images);
+  };
+
+  const handleWorkspaceDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    addAttachments(Array.from(e.dataTransfer.files));
+  };
+
+  const startMic = async (target: MicTarget) => {
+    setMicError(null);
+    if (runningInExtension && !extensionConfig?.apiBaseUrl) {
+      setMicError('Set your organisation\'s server URL in Settings before dictating.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const preferred = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
+      const mimeType = preferred.find(t => MediaRecorder.isTypeSupported(t)) || '';
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      micChunksRef.current = [];
+      recorder.ondataavailable = (e) => { if (e.data.size > 0) micChunksRef.current.push(e.data); };
+      recorder.onstop = () => {
+        stream.getTracks().forEach(t => t.stop());
+        const type = recorder.mimeType || 'audio/webm';
+        finishMic(target, new Blob(micChunksRef.current, { type }), type);
       };
-      reader.onerror = reject;
-      reader.readAsDataURL(file);
-    })));
-    setUploadedFiles(prev => [...prev, ...encoded]);
-    e.target.value = '';
+      recorder.start(1000);
+      micRecorderRef.current = recorder;
+      setMicTarget(target);
+      setMicPhase('recording');
+      setMicSeconds(0);
+      micTimerRef.current = window.setInterval(() => setMicSeconds(s => s + 1), 1000);
+    } catch (err: unknown) {
+      const e = err as Error;
+      setMicError(
+        e.name === 'NotAllowedError'
+          ? 'Microphone access denied. Allow mic access in your browser, or dictate from your phone instead.'
+          : `Could not start the microphone: ${e.message}`
+      );
+    }
+  };
+
+  const stopMic = () => {
+    if (micTimerRef.current) { clearInterval(micTimerRef.current); micTimerRef.current = null; }
+    if (micRecorderRef.current && micRecorderRef.current.state !== 'inactive') {
+      micRecorderRef.current.stop();
+    }
+  };
+
+  const finishMic = async (target: MicTarget, blob: Blob, mimeType: string) => {
+    setMicPhase('processing');
+    try {
+      const { endpoint, headers } = apiTarget();
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ audioData: await blobToBase64(blob), mimeType, mode: 'dictate' }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || `Server error ${response.status}`);
+      const text = String(data.text || '').trim();
+      if (!text) throw new Error('No speech was detected. Please try again.');
+      if (target === 'request') setInsRequest(prev => joinText(prev, text, ' '));
+      else setInsDictation(prev => joinText(prev, text, '\n\n'));
+    } catch (err: unknown) {
+      setMicError((err as Error).message || 'Dictation failed. Please try again.');
+    } finally {
+      setMicPhase('idle');
+      setMicTarget(null);
+    }
+  };
+
+  const hasInsuranceInput =
+    !!(insRequest.trim() || insPasted.trim() || insDictation.trim() || uploadedFiles.length > 0);
+
+  const generateInsuranceReply = async () => {
+    if (runningInExtension && !extensionConfig?.apiBaseUrl) {
+      setInsError('Set your organisation\'s server URL in Settings before generating.');
+      return;
+    }
+    if (attachmentsTooLarge) {
+      setInsError('The attachments are too large to send together. Remove a file or use smaller screenshots.');
+      return;
+    }
+    setInsError(null);
+    setAppState('transcribing');
+    try {
+      const { endpoint, headers } = apiTarget();
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          mode: 'insurance_doc',
+          request: insRequest,
+          pastedText: insPasted,
+          dictation: insDictation,
+          attachments: uploadedFiles,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || `Server error ${response.status}`);
+      setDocumentText(data.document || '');
+      setIcd10Codes(data.icd10_codes || []);
+      setCptCodes(data.cpt_codes || []);
+      setAppState('done');
+    } catch (err: unknown) {
+      // Back to the workspace with everything the doctor entered still in place
+      setInsError((err as Error).message || 'Could not generate the reply. Please try again.');
+      setAppState('idle');
+    }
   };
 
   const openSettings = () => {
@@ -467,7 +743,7 @@ export default function App() {
     { id: 'consultation',  label: 'Clinical Consultation',   desc: 'History, Exam & Codes' },
     { id: 'certificate',   label: 'Medical Certificate',     desc: 'Fitness / Leave cert' },
     { id: 'insurance',     label: 'Insurance Reply',         desc: 'Dictate letter to insurer' },
-    { id: 'insurance_doc', label: 'Insurance Reply + Docs',  desc: 'Upload query & attachments' },
+    { id: 'insurance_doc', label: 'Insurance Reply + Docs',  desc: 'Request, paste, snip & dictate' },
   ];
 
   const ModeSelector = () => (
@@ -488,35 +764,144 @@ export default function App() {
     </div>
   );
 
-  const DocumentUploadPanel = () => (
-    <div className="rounded-2xl border border-slate-700 overflow-hidden mb-4" style={{ backgroundColor: '#0d1f38' }}>
-      <div className="flex items-center justify-between px-5 py-3 border-b border-slate-700">
-        <p className="text-xs font-semibold uppercase tracking-widest text-slate-400">Insurance Documents</p>
-        <span className="text-xs text-slate-500">PDF, JPG, PNG</span>
-      </div>
-      <div className="p-4 space-y-3">
-        {uploadedFiles.length > 0 && (
-          <div className="space-y-2">
-            {uploadedFiles.map((f, i) => (
-              <div key={i} className="flex items-center justify-between text-sm bg-slate-800 rounded-lg px-3 py-2">
-                <span className="text-slate-200 truncate max-w-xs">{f.name}</span>
-                <button onClick={() => setUploadedFiles(prev => prev.filter((_, j) => j !== i))}
-                  className="text-slate-500 hover:text-red-400 ml-3 shrink-0">✕</button>
-              </div>
+  // Plain function (not a component) on purpose: components declared inside App remount on every
+  // keystroke, which would drop focus from the text boxes below.
+  const micButton = (target: MicTarget) => {
+    const active = micTarget === target;
+    if (active && micPhase === 'recording') {
+      return (
+        <button onClick={stopMic}
+          className="flex items-center gap-2 text-xs font-semibold px-3 py-1.5 rounded-lg text-white"
+          style={{ backgroundColor: '#dc2626' }}>
+          <Square size={12} fill="white" /> Stop · {formatTime(micSeconds)}
+        </button>
+      );
+    }
+    if (active && micPhase === 'processing') {
+      return (
+        <span className="flex items-center gap-2 text-xs text-slate-400 px-3 py-1.5">
+          <Loader2 size={14} className="animate-spin" /> Converting to text…
+        </span>
+      );
+    }
+    return (
+      <button onClick={() => startMic(target)} disabled={micPhase !== 'idle'}
+        className="flex items-center gap-2 text-xs font-semibold px-3 py-1.5 rounded-lg border border-slate-600 text-slate-200 hover:border-cyan-500 disabled:opacity-40 disabled:hover:border-slate-600"
+        style={{ backgroundColor: '#ffffff08' }}>
+        <Mic size={14} style={{ color: '#0891b2' }} /> Dictate
+      </button>
+    );
+  };
+
+  const renderInsuranceWorkspace = () => (
+    <div className="space-y-4" onPaste={handleWorkspacePaste}>
+      {insError && (
+        <div className="rounded-xl border border-red-500/40 px-4 py-3 text-sm text-red-300" style={{ backgroundColor: '#7f1d1d20' }}>
+          {insError}
+        </div>
+      )}
+      {micError && (
+        <div className="rounded-xl border border-amber-500/40 px-4 py-3 text-sm text-amber-300" style={{ backgroundColor: '#78350f20' }}>
+          {micError}
+        </div>
+      )}
+
+      {/* 1 · Request */}
+      <div className="rounded-2xl border border-slate-700 overflow-hidden" style={{ backgroundColor: '#0d1f38' }}>
+        <div className="flex items-center justify-between px-5 py-3 border-b border-slate-700">
+          <p className="text-xs font-semibold uppercase tracking-widest text-slate-400">1 · What do you need written?</p>
+          {micButton('request')}
+        </div>
+        <div className="p-4 space-y-3">
+          <textarea value={insRequest} onChange={e => setInsRequest(e.target.value)} rows={3}
+            placeholder="e.g. Justification for MRI lumbar spine — 6 weeks of radiating leg pain not responding to physiotherapy"
+            className="w-full rounded-xl border border-slate-700 bg-transparent px-3 py-2 text-sm text-slate-100 placeholder-slate-600 focus:outline-none focus:border-cyan-500" />
+          <div className="flex flex-wrap gap-2">
+            {REQUEST_EXAMPLES.map(ex => (
+              <button key={ex} onClick={() => setInsRequest(prev => prev.trim() ? prev : ex + ': ')}
+                className="text-xs px-2.5 py-1 rounded-full border border-slate-700 text-slate-400 hover:text-white hover:border-cyan-500">
+                {ex}
+              </button>
             ))}
           </div>
-        )}
-        <label className="flex items-center gap-3 p-3 rounded-xl border border-dashed border-slate-600 hover:border-cyan-500 cursor-pointer transition-colors">
-          <Upload size={18} style={{ color: '#0891b2' }} />
-          <span className="text-sm text-slate-400">
-            {uploadedFiles.length === 0 ? 'Upload insurance query letter, lab results, images…' : 'Add more files'}
-          </span>
-          <input type="file" accept="image/*,.pdf" multiple className="hidden" onChange={handleDocumentUpload} />
-        </label>
-        {uploadedFiles.length > 0 && (
-          <p className="text-xs text-slate-500">Then record or upload audio below — dictate any additional instructions or leave silent to let the AI work from the documents alone.</p>
-        )}
+        </div>
       </div>
+
+      {/* 2 · Documents */}
+      <div className="rounded-2xl border border-slate-700 overflow-hidden" style={{ backgroundColor: '#0d1f38' }}>
+        <div className="px-5 py-3 border-b border-slate-700">
+          <p className="text-xs font-semibold uppercase tracking-widest text-slate-400">2 · Insurance query &amp; documents</p>
+        </div>
+        <div className="p-4 space-y-3">
+          <textarea value={insPasted} onChange={e => setInsPasted(e.target.value)} rows={5}
+            placeholder="Paste the insurer's query, clinical notes or report text here…"
+            className="w-full rounded-xl border border-slate-700 bg-transparent px-3 py-2 text-sm text-slate-100 placeholder-slate-600 focus:outline-none focus:border-cyan-500" />
+
+          <div tabIndex={0} onDragOver={e => e.preventDefault()} onDrop={handleWorkspaceDrop}
+            className="flex flex-col items-center gap-1 text-center p-4 rounded-xl border border-dashed border-slate-600 focus:border-cyan-500 focus:outline-none hover:border-cyan-500 transition-colors">
+            <Clipboard size={20} style={{ color: '#0891b2' }} />
+            <p className="text-sm text-slate-300">Paste a screenshot here</p>
+            <p className="text-xs text-slate-500">
+              Snip with <kbd className="px-1 rounded bg-slate-800">Win</kbd>+<kbd className="px-1 rounded bg-slate-800">Shift</kbd>+<kbd className="px-1 rounded bg-slate-800">S</kbd>,
+              then click here and press <kbd className="px-1 rounded bg-slate-800">Ctrl</kbd>+<kbd className="px-1 rounded bg-slate-800">V</kbd> (Mac: <kbd className="px-1 rounded bg-slate-800">⌘</kbd>+<kbd className="px-1 rounded bg-slate-800">V</kbd>)
+            </p>
+            <label className="text-xs text-cyan-400 hover:text-cyan-300 cursor-pointer underline mt-1">
+              or browse for images / PDFs
+              <input type="file" accept="image/*,.pdf" multiple className="hidden"
+                onChange={e => { addAttachments(Array.from(e.target.files || [])); e.target.value = ''; }} />
+            </label>
+          </div>
+
+          {uploadedFiles.length > 0 && (
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                {uploadedFiles.map((f, i) => (
+                  <div key={i} className="relative rounded-lg border border-slate-700 overflow-hidden bg-slate-900">
+                    {f.mimeType.startsWith('image/') ? (
+                      <img src={`data:${f.mimeType};base64,${f.data}`} alt={f.name} className="w-full h-24 object-cover object-top" />
+                    ) : (
+                      <div className="w-full h-24 flex items-center justify-center">
+                        <FileText size={28} className="text-slate-500" />
+                      </div>
+                    )}
+                    <p className="text-xs text-slate-400 truncate px-2 py-1">{f.name}</p>
+                    <button onClick={() => setUploadedFiles(prev => prev.filter((_, j) => j !== i))}
+                      aria-label={`Remove ${f.name}`}
+                      className="absolute top-1 right-1 p-1 rounded-full bg-black/60 text-slate-200 hover:text-red-400">
+                      <X size={12} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+              <p className={`text-xs ${attachmentsTooLarge ? 'text-red-400' : 'text-slate-500'}`}>
+                {(attachmentChars * 0.75 / 1024 / 1024).toFixed(1)} MB of {(MAX_ATTACHMENT_BASE64_CHARS * 0.75 / 1024 / 1024).toFixed(1)} MB attached
+                {attachmentsTooLarge ? ' — remove a file to continue' : ''}
+              </p>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* 3 · Dictation */}
+      <div className="rounded-2xl border border-slate-700 overflow-hidden" style={{ backgroundColor: '#0d1f38' }}>
+        <div className="flex items-center justify-between px-5 py-3 border-b border-slate-700">
+          <p className="text-xs font-semibold uppercase tracking-widest text-slate-400">3 · Dictation</p>
+          {micButton('dictation')}
+        </div>
+        <div className="p-4 space-y-2">
+          <textarea value={insDictation} onChange={e => setInsDictation(e.target.value)} rows={5}
+            placeholder="Type here, press Dictate to use this computer's microphone, or dictate on your phone — it appears here automatically."
+            className="w-full rounded-xl border border-slate-700 bg-transparent px-3 py-2 text-sm text-slate-100 placeholder-slate-600 focus:outline-none focus:border-cyan-500" />
+          <p className="text-xs text-slate-500">You can edit the dictated text before generating the reply.</p>
+        </div>
+      </div>
+
+      <button onClick={generateInsuranceReply}
+        disabled={!hasInsuranceInput || micPhase !== 'idle' || attachmentsTooLarge}
+        className="w-full py-3 px-5 rounded-xl font-semibold text-white disabled:opacity-40"
+        style={{ backgroundColor: '#0891b2' }}>
+        Generate reply
+      </button>
     </div>
   );
 
@@ -525,7 +910,15 @@ export default function App() {
       {appState === 'idle' && (
         <>
         <ModeSelector />
-        {dictationMode === 'insurance_doc' && <DocumentUploadPanel />}
+        {dictationMode === 'insurance_doc' && (
+          <div className="rounded-2xl border border-slate-700 px-5 py-4 mb-4 space-y-1" style={{ backgroundColor: '#0d1f38' }}>
+            <p className="text-sm font-semibold text-white">Dictate for the Insurance workspace</p>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Your recording is converted to text and added to the Dictation box on the computer.
+              Add the request, pasted text and screenshots there, then generate the reply on the computer.
+            </p>
+          </div>
+        )}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <button onClick={startRecording}
             className="group p-6 rounded-2xl border border-slate-700 hover:border-cyan-500 transition-all text-left"
@@ -607,7 +1000,7 @@ export default function App() {
           <Loader2 size={48} className="animate-spin" style={{ color: '#0891b2' }} />
           <div className="text-center space-y-2">
             <p className="text-white font-semibold">Processing…</p>
-            <p className="text-slate-400 text-sm min-h-[36px]">{LOADING_MESSAGES[loadingMsgIndex]}</p>
+            <p className="text-slate-400 text-sm min-h-[36px]">{loadingMessages[loadingMsgIndex]}</p>
             <p className="text-slate-500 text-xs">Up to 60 seconds for longer recordings. Keep this page open.</p>
           </div>
         </div>
@@ -648,11 +1041,20 @@ export default function App() {
             )}
           </div>
         </div>
-        <button onClick={clearSession}
-          className="flex items-center gap-2 text-sm text-slate-400 hover:text-white px-3 py-2 rounded-lg border border-slate-700"
-          style={{ backgroundColor: '#0d1f38' }}>
-          <RotateCcw size={13} /> New
-        </button>
+        <div className="flex items-center gap-2">
+          {dictationMode === 'insurance_doc' && viewMode === 'desktop' && (
+            <button onClick={() => setAppState('idle')}
+              className="flex items-center gap-2 text-sm text-slate-200 px-3 py-2 rounded-lg border border-slate-600 hover:border-cyan-500"
+              style={{ backgroundColor: '#0d1f38' }}>
+              Edit &amp; regenerate
+            </button>
+          )}
+          <button onClick={clearSession}
+            className="flex items-center gap-2 text-sm text-slate-400 hover:text-white px-3 py-2 rounded-lg border border-slate-700"
+            style={{ backgroundColor: '#0d1f38' }}>
+            <RotateCcw size={13} /> New
+          </button>
+        </div>
       </div>
 
       {/* Document view for certificate / insurance */}
@@ -674,7 +1076,7 @@ export default function App() {
             {documentText ? (
               <pre className="text-slate-200 text-sm leading-relaxed whitespace-pre-wrap font-sans">{documentText}</pre>
             ) : (
-              <p className="text-slate-500 italic text-sm">No document could be generated. The audio may contain no speech.</p>
+              <p className="text-slate-500 italic text-sm">No document could be generated. Check that the request, text or documents contain enough detail.</p>
             )}
           </div>
         </div>
@@ -710,9 +1112,9 @@ export default function App() {
 
       <CodeSection title="ICD-10 Codes" codes={icd10Codes} copied={icdCopied} onCopy={copyIcd} />
 
-      {dictationMode === 'consultation' && (
+      {(dictationMode === 'consultation' || dictationMode === 'insurance_doc') && (
         <CodeSection
-          title="CPT Codes"
+          title={dictationMode === 'insurance_doc' ? 'CPT Codes (requested service)' : 'CPT Codes'}
           codes={cptCodes}
           copied={cptCopied}
           onCopy={copyCpt}
@@ -767,10 +1169,29 @@ export default function App() {
               <div className="w-16 h-16 rounded-full flex items-center justify-center" style={{ backgroundColor: '#0891b220' }}>
                 <Send size={28} style={{ color: '#0891b2' }} />
               </div>
-              <div className="text-center">
-                <p className="text-white font-semibold text-lg">Results sent!</p>
-                <p className="text-slate-400 text-sm mt-1">The computer should show the results automatically.</p>
-              </div>
+              {dictationMode === 'insurance_doc' ? (
+                <div className="text-center w-full space-y-3">
+                  <div>
+                    <p className="text-white font-semibold text-lg">
+                      {dictationSendFailed ? 'Could not reach the computer' : 'Dictation sent!'}
+                    </p>
+                    <p className="text-slate-400 text-sm mt-1">
+                      {dictationSendFailed
+                        ? 'Tap Resend to try again.'
+                        : 'It was added to the Dictation box in the Insurance workspace on the computer (open "Insurance Reply + Docs" there).'}
+                    </p>
+                  </div>
+                  <p className="text-left text-sm text-slate-300 whitespace-pre-wrap rounded-xl border border-slate-700 px-4 py-3 max-h-48 overflow-y-auto"
+                    style={{ backgroundColor: '#0d1f38' }}>
+                    {phoneDictation}
+                  </p>
+                </div>
+              ) : (
+                <div className="text-center">
+                  <p className="text-white font-semibold text-lg">Results sent!</p>
+                  <p className="text-slate-400 text-sm mt-1">The computer should show the results automatically.</p>
+                </div>
+              )}
               {desktopGone && (
                 <div className="w-full rounded-xl border border-amber-500/40 px-4 py-3 text-center" style={{ backgroundColor: '#78350f20' }}>
                   <p className="text-amber-400 text-sm font-semibold">⚠️ Computer session has changed</p>
@@ -778,11 +1199,15 @@ export default function App() {
                 </div>
               )}
               <button onClick={async () => {
+                if (dictationMode === 'insurance_doc') {
+                  setDictationSendFailed(!(await postDictationToDesktop(phoneDictation)));
+                  return;
+                }
                 try {
                   await fetch('/api/session', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ sessionId, history, examination, assessment_and_plan: assessmentAndPlan, document: documentText, icd10_codes: icd10Codes, cpt_codes: cptCodes }),
+                    body: JSON.stringify({ sessionId, mode: dictationMode, history, examination, assessment_and_plan: assessmentAndPlan, document: documentText, icd10_codes: icd10Codes, cpt_codes: cptCodes }),
                   });
                 } catch { /* ignore */ }
               }}
@@ -793,12 +1218,14 @@ export default function App() {
               <button onClick={clearSession}
                 className="flex items-center gap-2 px-5 py-3 rounded-xl font-semibold text-white"
                 style={{ backgroundColor: '#0891b2' }}>
-                <RotateCcw size={16} /> Record Next Patient
+                <RotateCcw size={16} /> {dictationMode === 'insurance_doc' ? 'Dictate More' : 'Record Next Patient'}
               </button>
-              <button onClick={() => setAppState('done')}
-                className="text-xs text-slate-500 underline">
-                View results on this phone
-              </button>
+              {dictationMode !== 'insurance_doc' && (
+                <button onClick={() => setAppState('done')}
+                  className="text-xs text-slate-500 underline">
+                  View results on this phone
+                </button>
+              )}
             </div>
           ) : appState === 'done' ? (
             <ResultsView showSyncBadge />
@@ -848,7 +1275,14 @@ export default function App() {
 
             {/* Left: record / upload / recording states */}
             <div className={appState === 'idle' && !runningInExtension ? 'lg:col-span-3 space-y-4' : ''}>
-              <RecordingUI />
+              {dictationMode === 'insurance_doc' && appState === 'idle' ? (
+                <>
+                  <ModeSelector />
+                  {renderInsuranceWorkspace()}
+                </>
+              ) : (
+                <RecordingUI />
+              )}
             </div>
 
             {/* Right: phone session panel (web only, not in extension) */}
@@ -861,8 +1295,9 @@ export default function App() {
                     <h2 className="font-semibold text-white">Record on your phone</h2>
                   </div>
                   <p className="text-slate-400 text-sm leading-relaxed">
-                    If your computer mic is blocked, scan this QR code on your phone.
-                    Results will appear here automatically.
+                    {dictationMode === 'insurance_doc'
+                      ? 'Scan this QR code, choose "Insurance Reply + Docs" on your phone and dictate. The text appears in the Dictation box here.'
+                      : 'If your computer mic is blocked, scan this QR code on your phone. Results will appear here automatically.'}
                   </p>
                   <div className="flex justify-center">
                     {qrDataUrl ? (

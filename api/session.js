@@ -32,7 +32,18 @@ export default async function handler(req, res) {
 
   // GET — desktop polls for session result; phone checks heartbeat
   if (req.method === 'GET') {
-    const { id, alive } = req.query;
+    const { id, alive, dict } = req.query;
+
+    // Desktop pulls dictation chunks sent from the phone: ?dict=SESSION_ID
+    if (dict) {
+      try {
+        const { result } = await upstash(restUrl, token, ['LRANGE', `ds:dict:${dict}`, 0, -1]);
+        return res.status(200).json({ chunks: Array.isArray(result) ? result : [] });
+      } catch (err) {
+        console.error('Session dictation GET error:', err);
+        return res.status(500).json({ error: err.message });
+      }
+    }
 
     // Phone heartbeat check: ?alive=SESSION_ID
     if (alive) {
@@ -59,7 +70,21 @@ export default async function handler(req, res) {
 
   // DELETE — desktop clears session so old data isn't re-picked-up after New
   if (req.method === 'DELETE') {
-    const { id } = req.query;
+    const { id, dict, consumed } = req.query;
+
+    // Desktop acknowledges the first N dictation chunks it has taken: ?dict=ID&consumed=N
+    if (dict) {
+      const n = parseInt(consumed, 10);
+      if (!Number.isInteger(n) || n < 1) return res.status(400).json({ error: 'Missing consumed count' });
+      try {
+        await upstash(restUrl, token, ['LTRIM', `ds:dict:${dict}`, n, -1]);
+        return res.status(200).json({ ok: true });
+      } catch (err) {
+        console.error('Session dictation DELETE error:', err);
+        return res.status(500).json({ error: err.message });
+      }
+    }
+
     if (!id) return res.status(400).json({ error: 'Missing session id' });
     try {
       await upstash(restUrl, token, ['DEL', `ds:session:${id}`]);
@@ -79,8 +104,22 @@ export default async function handler(req, res) {
       }
     }
 
-    const { sessionId, heartbeat, history, examination, assessment_and_plan, document, icd10_codes, cpt_codes } = body;
+    const { sessionId, heartbeat, dictation, mode, history, examination, assessment_and_plan, document, icd10_codes, cpt_codes } = body;
     if (!sessionId) return res.status(400).json({ error: 'Missing sessionId' });
+
+    // Phone dictation — append a text chunk for the desktop to pull (kept 1 hour, removed once pulled)
+    if (typeof dictation === 'string') {
+      const text = dictation.trim().slice(0, 20000);
+      if (!text) return res.status(400).json({ error: 'Empty dictation' });
+      try {
+        await upstash(restUrl, token, ['RPUSH', `ds:dict:${sessionId}`, text]);
+        await upstash(restUrl, token, ['EXPIRE', `ds:dict:${sessionId}`, 3600]);
+        return res.status(200).json({ ok: true });
+      } catch (err) {
+        console.error('Session dictation POST error:', err);
+        return res.status(500).json({ error: err.message });
+      }
+    }
 
     // Desktop heartbeat — just refresh the alive key, don't touch session data
     if (heartbeat) {
@@ -93,7 +132,7 @@ export default async function handler(req, res) {
     }
 
     try {
-      const value = JSON.stringify({ history, examination, assessment_and_plan, document, icd10_codes, cpt_codes });
+      const value = JSON.stringify({ mode, history, examination, assessment_and_plan, document, icd10_codes, cpt_codes });
       // Store for 2 hours (7200 seconds)
       await upstash(restUrl, token, ['SET', `ds:session:${sessionId}`, value, 'EX', 7200]);
       // Also refresh the alive key so phone knows this session is active
