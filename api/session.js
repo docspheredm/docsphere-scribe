@@ -32,7 +32,18 @@ export default async function handler(req, res) {
 
   // GET — desktop polls for session result; phone checks heartbeat
   if (req.method === 'GET') {
-    const { id, alive, dict } = req.query;
+    const { id, alive, dict, photo } = req.query;
+
+    // Desktop pulls phone photos one at a time, to keep each response small: ?photo=SESSION_ID
+    if (photo) {
+      try {
+        const { result } = await upstash(restUrl, token, ['LINDEX', `ds:photo:${photo}`, 0]);
+        return res.status(200).json({ photo: result ? JSON.parse(result) : null });
+      } catch (err) {
+        console.error('Session photo GET error:', err.message);
+        return res.status(500).json({ error: 'Could not read photo' });
+      }
+    }
 
     // Desktop pulls dictation chunks sent from the phone: ?dict=SESSION_ID
     if (dict) {
@@ -49,7 +60,7 @@ export default async function handler(req, res) {
     if (alive) {
       try {
         const { result } = await upstash(restUrl, token, ['GET', `ds:alive:${alive}`]);
-        return res.status(200).json({ alive: !!result });
+        return res.status(200).json({ alive: !!result, mode: result });
       } catch (err) {
         return res.status(200).json({ alive: false });
       }
@@ -70,7 +81,18 @@ export default async function handler(req, res) {
 
   // DELETE — desktop clears session so old data isn't re-picked-up after New
   if (req.method === 'DELETE') {
-    const { id, dict, consumed } = req.query;
+    const { id, dict, consumed, photo } = req.query;
+
+    // Desktop has taken the oldest photo — remove it straight away
+    if (photo) {
+      try {
+        await upstash(restUrl, token, ['LPOP', `ds:photo:${photo}`]);
+        return res.status(200).json({ ok: true });
+      } catch (err) {
+        console.error('Session photo DELETE error:', err.message);
+        return res.status(500).json({ error: 'Could not remove photo' });
+      }
+    }
 
     // Desktop acknowledges the first N dictation chunks it has taken: ?dict=ID&consumed=N
     if (dict) {
@@ -87,7 +109,7 @@ export default async function handler(req, res) {
 
     if (!id) return res.status(400).json({ error: 'Missing session id' });
     try {
-      await upstash(restUrl, token, ['DEL', `ds:session:${id}`]);
+      await upstash(restUrl, token, ['DEL', `ds:session:${id}`, `ds:dict:${id}`, `ds:photo:${id}`]);
       return res.status(200).json({ ok: true });
     } catch (err) {
       console.error('Session DELETE error:', err);
@@ -104,8 +126,24 @@ export default async function handler(req, res) {
       }
     }
 
-    const { sessionId, heartbeat, dictation, mode, history, examination, assessment_and_plan, document, icd10_codes, cpt_codes } = body;
+    const { sessionId, heartbeat, photo, dictation, mode, history, examination, assessment_and_plan, document, icd10_codes, cpt_codes } = body;
     if (!sessionId) return res.status(400).json({ error: 'Missing sessionId' });
+
+    // Phone photo — held for the desktop to pull (15 minutes at most, removed once pulled)
+    if (photo) {
+      const { name, mimeType, data } = photo;
+      if (!['image/jpeg', 'image/png'].includes(mimeType) || typeof data !== 'string' || data.length > 950000) {
+        return res.status(400).json({ error: 'Unsupported or oversized photo' });
+      }
+      try {
+        await upstash(restUrl, token, ['RPUSH', `ds:photo:${sessionId}`, JSON.stringify({ name: String(name).slice(0, 80), mimeType, data })]);
+        await upstash(restUrl, token, ['EXPIRE', `ds:photo:${sessionId}`, 900]);
+        return res.status(200).json({ ok: true });
+      } catch (err) {
+        console.error('Session photo POST error:', err.message);
+        return res.status(500).json({ error: 'Could not send photo' });
+      }
+    }
 
     // Phone dictation — append a text chunk for the desktop to pull (kept 1 hour, removed once pulled)
     if (typeof dictation === 'string') {
@@ -124,7 +162,7 @@ export default async function handler(req, res) {
     // Desktop heartbeat — just refresh the alive key, don't touch session data
     if (heartbeat) {
       try {
-        await upstash(restUrl, token, ['SET', `ds:alive:${sessionId}`, '1', 'EX', 30]);
+        await upstash(restUrl, token, ['SET', `ds:alive:${sessionId}`, typeof mode === 'string' ? mode.slice(0, 20) : '1', 'EX', 30]);
         return res.status(200).json({ ok: true });
       } catch (err) {
         return res.status(200).json({ ok: false });
@@ -135,8 +173,6 @@ export default async function handler(req, res) {
       const value = JSON.stringify({ mode, history, examination, assessment_and_plan, document, icd10_codes, cpt_codes });
       // Store for 2 hours (7200 seconds)
       await upstash(restUrl, token, ['SET', `ds:session:${sessionId}`, value, 'EX', 7200]);
-      // Also refresh the alive key so phone knows this session is active
-      await upstash(restUrl, token, ['SET', `ds:alive:${sessionId}`, '1', 'EX', 30]);
       return res.status(200).json({ ok: true });
     } catch (err) {
       console.error('Session POST error:', err);

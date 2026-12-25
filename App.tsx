@@ -12,6 +12,7 @@ type AppState = 'idle' | 'recording' | 'captured' | 'transcribing' | 'done' | 'e
 type ViewMode = 'desktop' | 'phone';
 type DictationMode = 'consultation' | 'certificate' | 'insurance' | 'insurance_doc';
 interface UploadedFile { name: string; mimeType: string; data: string; }
+interface PhonePhoto { id: number; file: UploadedFile; status: 'sending' | 'sent' | 'failed'; }
 type MicTarget = 'request' | 'dictation';
 
 interface ClinicalHistory {
@@ -85,10 +86,10 @@ function joinText(prev: string, add: string, separator: string): string {
 }
 
 // Downscale + re-encode screenshots so several fit under the upload limit; fall back to the original bytes.
-async function imageToUploaded(file: Blob, name: string): Promise<UploadedFile> {
+async function imageToUploaded(file: Blob, name: string, maxDimension = MAX_IMAGE_DIMENSION, quality = 0.85): Promise<UploadedFile> {
   try {
     const bitmap = await createImageBitmap(file);
-    const scale = Math.min(1, MAX_IMAGE_DIMENSION / Math.max(bitmap.width, bitmap.height));
+    const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height));
     const canvas = document.createElement('canvas');
     canvas.width = Math.round(bitmap.width * scale);
     canvas.height = Math.round(bitmap.height * scale);
@@ -98,7 +99,7 @@ async function imageToUploaded(file: Blob, name: string): Promise<UploadedFile> 
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
     bitmap.close();
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+    const dataUrl = canvas.toDataURL('image/jpeg', quality);
     return { name: name.replace(/\.[^.]+$/, '') + '.jpg', mimeType: 'image/jpeg', data: dataUrl.split(',')[1] };
   } catch {
     return { name, mimeType: file.type || 'image/png', data: await blobToBase64(file) };
@@ -142,6 +143,9 @@ export default function App() {
   const [insError, setInsError] = useState<string | null>(null);
   const [phoneDictation, setPhoneDictation] = useState('');
   const [dictationSendFailed, setDictationSendFailed] = useState(false);
+  const [phonePhotos, setPhonePhotos] = useState<PhonePhoto[]>([]);
+  const [photoError, setPhotoError] = useState<string | null>(null);
+  const desktopModeRef = useRef<string | null>(null);
   const [micTarget, setMicTarget] = useState<MicTarget | null>(null);
   const [micPhase, setMicPhase] = useState<'idle' | 'recording' | 'processing'>('idle');
   const [micSeconds, setMicSeconds] = useState(0);
@@ -238,11 +242,17 @@ export default function App() {
         const res = await fetch(`/api/session?dict=${sessionId}`);
         const data = await res.json();
         const chunks: string[] = Array.isArray(data.chunks) ? data.chunks : [];
-        if (chunks.length === 0) return;
-        // Acknowledge first: if this fails nothing is appended, so a retry can't duplicate text
-        const ack = await fetch(`/api/session?dict=${sessionId}&consumed=${chunks.length}`, { method: 'DELETE' });
-        if (!ack.ok) return;
-        setInsDictation(prev => chunks.reduce((acc, c) => joinText(acc, c, '\n\n'), prev));
+        // Acknowledge first: if this fails nothing is added, so a retry can't duplicate it
+        if (chunks.length > 0) {
+          const ack = await fetch(`/api/session?dict=${sessionId}&consumed=${chunks.length}`, { method: 'DELETE' });
+          if (ack.ok) setInsDictation(prev => chunks.reduce((acc, c) => joinText(acc, c, '\n\n'), prev));
+        }
+
+        const { photo } = await (await fetch(`/api/session?photo=${sessionId}`)).json();
+        if (photo) {
+          const ack = await fetch(`/api/session?photo=${sessionId}`, { method: 'DELETE' });
+          if (ack.ok) setUploadedFiles(prev => [...prev, photo]);
+        }
       } catch { /* network blip — try again next tick */ }
       finally { pullingDictationRef.current = false; }
     };
@@ -259,12 +269,31 @@ export default function App() {
     const ping = () => fetch('/api/session', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId, heartbeat: true }),
+      body: JSON.stringify({ sessionId, heartbeat: true, mode: dictationMode }),
     }).catch(() => {});
     ping(); // immediate ping on mount
     const hb = window.setInterval(ping, 20000);
     return () => clearInterval(hb);
-  }, [viewMode, sessionId, runningInExtension]);
+  }, [viewMode, sessionId, runningInExtension, dictationMode]);
+
+  // ── Phone follows the computer's dictation type (a manual choice sticks until the computer changes) ──
+
+  useEffect(() => {
+    if (viewMode !== 'phone' || !sessionId || appState !== 'idle') return;
+    const follow = async () => {
+      try {
+        const data = await (await fetch(`/api/session?alive=${sessionId}`)).json();
+        const known = ['consultation', 'certificate', 'insurance', 'insurance_doc'];
+        if (known.includes(data.mode) && data.mode !== desktopModeRef.current) {
+          desktopModeRef.current = data.mode;
+          setDictationMode(data.mode as DictationMode);
+        }
+      } catch { /* ignore */ }
+    };
+    follow();
+    const t = window.setInterval(follow, 8000);
+    return () => clearInterval(t);
+  }, [viewMode, sessionId, appState]);
 
   // ── Phone heartbeat check — detects if desktop was refreshed ────────────────
 
@@ -488,6 +517,8 @@ export default function App() {
     setInsDictation('');
     setInsError(null);
     setMicError(null);
+    setPhonePhotos([]);
+    setPhotoError(null);
     setPhoneDictation('');
     setDictationSendFailed(false);
     setIcd10Codes([]);
@@ -550,6 +581,75 @@ export default function App() {
     e.preventDefault();
     addAttachments(Array.from(e.dataTransfer.files));
   };
+
+  const sendPhoto = async (id: number, file: UploadedFile) => {
+    let ok = false;
+    try {
+      const res = await fetch('/api/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId, photo: file }),
+      });
+      ok = res.ok;
+    } catch { /* shown as failed below */ }
+    setPhonePhotos(prev => prev.map(p => p.id === id ? { ...p, status: ok ? 'sent' : 'failed' } : p));
+  };
+
+  const addPhonePhotos = async (files: File[]) => {
+    setPhotoError(null);
+    for (const [i, f] of files.entries()) {
+      const id = Date.now() + i;
+      const name = `phone-photo-${id}.jpg`;
+      let photo = await imageToUploaded(f, name, 1600, 0.75);
+      if (photo.data.length > 900_000) photo = await imageToUploaded(f, name, 1200, 0.7);
+      if (!['image/jpeg', 'image/png'].includes(photo.mimeType) || photo.data.length > 950_000) {
+        setPhotoError('That picture could not be prepared. Try taking it again with the camera.');
+        continue;
+      }
+      setPhonePhotos(prev => [...prev, { id, file: photo, status: 'sending' }]);
+      await sendPhoto(id, photo);
+    }
+  };
+
+  // Plain function, not a component: a remount while the camera is open would lose the picture.
+  const renderPhonePhotos = () => (
+    <div className="rounded-2xl border border-slate-700 p-4 space-y-3" style={{ backgroundColor: '#0d1f38' }}>
+      <p className="text-sm font-semibold text-white">Add documents to the insurance reply</p>
+      <div className="grid grid-cols-2 gap-3">
+        {[{ label: 'Take photo', camera: true }, { label: 'From gallery', camera: false }].map(o => (
+          <label key={o.label}
+            className="flex flex-col items-center gap-1 py-4 rounded-xl border border-dashed border-slate-600 text-sm text-slate-200 cursor-pointer">
+            <Upload size={20} style={{ color: '#0891b2' }} />
+            {o.label}
+            <input type="file" accept="image/*" className="hidden"
+              {...(o.camera ? { capture: 'environment' as const } : { multiple: true })}
+              onChange={e => { addPhonePhotos(Array.from(e.target.files || [])); e.target.value = ''; }} />
+          </label>
+        ))}
+      </div>
+      {photoError && <p className="text-xs text-red-300">{photoError}</p>}
+      {phonePhotos.length > 0 && (
+        <div className="grid grid-cols-3 gap-2">
+          {phonePhotos.map(p => (
+            <div key={p.id} className="rounded-lg border border-slate-700 overflow-hidden">
+              <img src={`data:${p.file.mimeType};base64,${p.file.data}`} alt="Photo of document" className="w-full h-20 object-cover" />
+              {p.status === 'failed' ? (
+                <button onClick={() => {
+                  setPhonePhotos(prev => prev.map(x => x.id === p.id ? { ...x, status: 'sending' } : x));
+                  sendPhoto(p.id, p.file);
+                }} className="w-full text-xs py-1 text-red-300 underline">Retry</button>
+              ) : (
+                <p className="text-xs text-center py-1 text-slate-400">{p.status === 'sent' ? 'Sent ✓' : 'Sending…'}</p>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      <p className="text-xs text-slate-500 leading-relaxed">
+        Photos appear under "Insurance Reply + Docs" on the computer. Below, you can also record dictation.
+      </p>
+    </div>
+  );
 
   const startMic = async (target: MicTarget) => {
     setMicError(null);
@@ -915,7 +1015,7 @@ export default function App() {
             <p className="text-sm font-semibold text-white">Dictate for the Insurance workspace</p>
             <p className="text-xs text-slate-400 leading-relaxed">
               Your recording is converted to text and added to the Dictation box on the computer.
-              Add the request, pasted text and screenshots there, then generate the reply on the computer.
+              Add the request and pasted text there, then generate the reply on the computer.
             </p>
           </div>
         )}
@@ -1232,7 +1332,10 @@ export default function App() {
           ) : appState === 'error' ? (
             <ErrorView />
           ) : (
-            <RecordingUI />
+            <>
+              {dictationMode === 'insurance_doc' && appState === 'idle' && renderPhonePhotos()}
+              <RecordingUI />
+            </>
           )}
         </main>
       </div>
@@ -1296,7 +1399,7 @@ export default function App() {
                   </div>
                   <p className="text-slate-400 text-sm leading-relaxed">
                     {dictationMode === 'insurance_doc'
-                      ? 'Scan this QR code, choose "Insurance Reply + Docs" on your phone and dictate. The text appears in the Dictation box here.'
+                      ? 'Scan this QR code, and your phone can take photos of documents and dictate. Both appear in this workspace.'
                       : 'If your computer mic is blocked, scan this QR code on your phone. Results will appear here automatically.'}
                   </p>
                   <div className="flex justify-center">
