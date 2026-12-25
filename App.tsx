@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import QRCode from 'qrcode';
+import { newSessionKey, keyFromHash, seal, unseal } from './utils/sessionCrypto';
 import {
   Mic, Upload, Square, FileAudio, Clipboard, ClipboardCheck,
   RotateCcw, AlertCircle, CheckCircle2, Loader2, Smartphone, Send, Settings, X, FileText,
@@ -12,6 +13,10 @@ type AppState = 'idle' | 'recording' | 'captured' | 'transcribing' | 'done' | 'e
 type ViewMode = 'desktop' | 'phone';
 type DictationMode = 'consultation' | 'certificate' | 'insurance' | 'insurance_doc';
 interface UploadedFile { name: string; mimeType: string; data: string; }
+interface SyncedResult {
+  mode?: DictationMode; history?: ClinicalHistory; examination?: string; assessment_and_plan?: string;
+  document?: string; icd10_codes?: ICD10Code[]; cpt_codes?: CPTCode[];
+}
 interface PhonePhoto { id: number; file: UploadedFile; status: 'sending' | 'sent' | 'failed'; }
 type MicTarget = 'request' | 'dictation';
 
@@ -112,8 +117,10 @@ function generateSessionId(): string {
   ).join('');
 }
 
-async function buildQRDataUrl(sessionId: string): Promise<string> {
-  const url = `${window.location.origin}${window.location.pathname}?s=${sessionId}`;
+const phoneLink = (sessionId: string, key: string) =>
+  `${window.location.origin}${window.location.pathname}?s=${sessionId}#k=${key}`;
+
+async function buildQRDataUrl(url: string): Promise<string> {
   return QRCode.toDataURL(url, {
     width: 180, margin: 2,
     color: { dark: '#38bdf8', light: '#0d1f38' },
@@ -127,6 +134,8 @@ export default function App() {
   const [appState, setAppState] = useState<AppState>('idle');
   const [sessionId, setSessionId] = useState('');
   const [qrDataUrl, setQrDataUrl] = useState('');
+  const [sessionKey, setSessionKey] = useState('');
+  const [linkCopied, setLinkCopied] = useState(false);
 
   const [audioBlob, setAudioBlob] = useState<Blob | null>(null);
   const [audioMimeType, setAudioMimeType] = useState('audio/webm');
@@ -191,10 +200,13 @@ export default function App() {
     if (s) {
       setViewMode('phone');
       setSessionId(s);
+      setSessionKey(keyFromHash(window.location.hash));
     } else {
       const id = generateSessionId();
       setSessionId(id);
-      buildQRDataUrl(id).then(setQrDataUrl).catch(console.error);
+      const key = newSessionKey();
+      setSessionKey(key);
+      buildQRDataUrl(phoneLink(id, key)).then(setQrDataUrl).catch(console.error);
     }
   }, [runningInExtension]);
 
@@ -211,21 +223,22 @@ export default function App() {
         const data = await res.json();
         if (data.ready) {
           // Don't clearInterval — keep polling so next patient's results are picked up automatically
+          const r = await unseal<SyncedResult>(sessionKey, sessionId, 'result', data.payload);
           // Show the result the way the phone produced it, whatever mode this screen was in
-          setDictationMode((data.mode as DictationMode) || 'consultation');
-          setHistory(data.history || EMPTY_HISTORY);
-          setExamination(data.examination || '');
-          setAssessmentAndPlan(data.assessment_and_plan || '');
-          setDocumentText(data.document || '');
-          setIcd10Codes(data.icd10_codes || []);
-          setCptCodes(data.cpt_codes || []);
+          setDictationMode(r.mode || 'consultation');
+          setHistory(r.history || EMPTY_HISTORY);
+          setExamination(r.examination || '');
+          setAssessmentAndPlan(r.assessment_and_plan || '');
+          setDocumentText(r.document || '');
+          setIcd10Codes(r.icd10_codes || []);
+          setCptCodes(r.cpt_codes || []);
           setAppState('done');
         }
       } catch { /* network blip — keep polling */ }
     }, 3000);
 
     return () => { if (pollRef.current) clearInterval(pollRef.current); };
-  }, [viewMode, sessionId, runningInExtension]);
+  }, [viewMode, sessionId, sessionKey, runningInExtension]);
 
   // ── Desktop pulls dictation typed/spoken on the phone ──────────────────────
   // Only while the workspace is showing, so a chunk for the next patient waits
@@ -242,16 +255,21 @@ export default function App() {
         const res = await fetch(`/api/session?dict=${sessionId}`);
         const data = await res.json();
         const chunks: string[] = Array.isArray(data.chunks) ? data.chunks : [];
+        // Anything that won't decrypt is removed too (so it can't block the queue) and reported
+        const unreadable = () => setInsError('Something sent from the phone could not be opened. Scan the QR code again and resend it.');
         // Acknowledge first: if this fails nothing is added, so a retry can't duplicate it
         if (chunks.length > 0) {
+          const opened = await Promise.all(chunks.map(c =>
+            unseal<string>(sessionKey, sessionId, 'dictation', c).catch(() => { unreadable(); return ''; })));
           const ack = await fetch(`/api/session?dict=${sessionId}&consumed=${chunks.length}`, { method: 'DELETE' });
-          if (ack.ok) setInsDictation(prev => chunks.reduce((acc, c) => joinText(acc, c, '\n\n'), prev));
+          if (ack.ok) setInsDictation(prev => opened.reduce((acc, t) => joinText(acc, t, '\n\n'), prev));
         }
 
         const { photo } = await (await fetch(`/api/session?photo=${sessionId}`)).json();
         if (photo) {
+          const file = await unseal<UploadedFile>(sessionKey, sessionId, 'photo', photo).catch(() => { unreadable(); return null; });
           const ack = await fetch(`/api/session?photo=${sessionId}`, { method: 'DELETE' });
-          if (ack.ok) setUploadedFiles(prev => [...prev, photo]);
+          if (ack.ok && file) setUploadedFiles(prev => [...prev, file]);
         }
       } catch { /* network blip — try again next tick */ }
       finally { pullingDictationRef.current = false; }
@@ -260,7 +278,7 @@ export default function App() {
     pull();
     const t = window.setInterval(pull, 3000);
     return () => clearInterval(t);
-  }, [viewMode, sessionId, runningInExtension, dictationMode, appState]);
+  }, [viewMode, sessionId, sessionKey, runningInExtension, dictationMode, appState]);
 
   // ── Desktop heartbeat — lets phone detect if desktop session changed ────────
 
@@ -401,7 +419,7 @@ export default function App() {
       const res = await fetch('/api/session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId, dictation: text }),
+        body: JSON.stringify({ sessionId, dictation: await seal(sessionKey, sessionId, 'dictation', text) }),
       });
       return res.ok;
     } catch {
@@ -481,7 +499,9 @@ export default function App() {
           const sync = await fetch('/api/session', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sessionId, mode: dictationMode, history: h, examination: ex, assessment_and_plan: ap, document: doc, icd10_codes: icd, cpt_codes: cpt }),
+            body: JSON.stringify({ sessionId, payload: await seal(sessionKey, sessionId, 'result', {
+              mode: dictationMode, history: h, examination: ex, assessment_and_plan: ap, document: doc, icd10_codes: icd, cpt_codes: cpt,
+            }) }),
           });
           if (!sync.ok) throw new Error(`Session sync failed (${sync.status})`);
           setAppState('sent');
@@ -588,7 +608,7 @@ export default function App() {
       const res = await fetch('/api/session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId, photo: file }),
+        body: JSON.stringify({ sessionId, photo: await seal(sessionKey, sessionId, 'photo', file) }),
       });
       ok = res.ok;
     } catch { /* shown as failed below */ }
@@ -601,8 +621,9 @@ export default function App() {
       const id = Date.now() + i;
       const name = `phone-photo-${id}.jpg`;
       let photo = await imageToUploaded(f, name, 1600, 0.75);
-      if (photo.data.length > 900_000) photo = await imageToUploaded(f, name, 1200, 0.7);
-      if (!['image/jpeg', 'image/png'].includes(photo.mimeType) || photo.data.length > 950_000) {
+      if (photo.data.length > 650_000) photo = await imageToUploaded(f, name, 1200, 0.7);
+      if (photo.data.length > 650_000) photo = await imageToUploaded(f, name, 1000, 0.6);
+      if (!['image/jpeg', 'image/png'].includes(photo.mimeType) || photo.data.length > 700_000) {
         setPhotoError('That picture could not be prepared. Try taking it again with the camera.');
         continue;
       }
@@ -1264,6 +1285,13 @@ export default function App() {
             <p className="font-mono font-bold text-lg tracking-widest" style={{ color: '#0891b2' }}>{sessionId}</p>
           </div>
 
+          {!sessionKey && (
+            <div className="rounded-xl border border-amber-500/40 px-4 py-3 text-center" style={{ backgroundColor: '#78350f20' }}>
+              <p className="text-amber-400 text-sm font-semibold">Not securely connected</p>
+              <p className="text-amber-300/70 text-xs mt-1">Scan the QR code on the computer again. Nothing can be sent to the computer until you do.</p>
+            </div>
+          )}
+
           {appState === 'sent' ? (
             <div className="flex flex-col items-center space-y-4 py-8">
               <div className="w-16 h-16 rounded-full flex items-center justify-center" style={{ backgroundColor: '#0891b220' }}>
@@ -1307,7 +1335,9 @@ export default function App() {
                   await fetch('/api/session', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ sessionId, mode: dictationMode, history, examination, assessment_and_plan: assessmentAndPlan, document: documentText, icd10_codes: icd10Codes, cpt_codes: cptCodes }),
+                    body: JSON.stringify({ sessionId, payload: await seal(sessionKey, sessionId, 'result', {
+                      mode: dictationMode, history, examination, assessment_and_plan: assessmentAndPlan, document: documentText, icd10_codes: icd10Codes, cpt_codes: cptCodes,
+                    }) }),
                   });
                 } catch { /* ignore */ }
               }}
@@ -1412,10 +1442,14 @@ export default function App() {
                     )}
                   </div>
                   <div className="text-center space-y-1">
-                    <p className="text-xs text-slate-500">Or open this URL on your phone:</p>
-                    <p className="font-mono text-xs text-slate-400 break-all">
-                      {window.location.origin}?s=<span style={{ color: '#0891b2' }}>{sessionId}</span>
-                    </p>
+                    <button
+                      onClick={() => navigator.clipboard.writeText(phoneLink(sessionId, sessionKey))
+                        .then(() => { setLinkCopied(true); window.setTimeout(() => setLinkCopied(false), 2000); })
+                        .catch(() => {})}
+                      className="text-xs text-slate-400 underline">
+                      {linkCopied ? 'Link copied' : "Can't scan? Copy the secure phone link"}
+                    </button>
+                    <p className="text-xs text-slate-600">🔒 Phone ↔ computer transfers are encrypted</p>
                   </div>
                   <div className="flex items-center gap-2 justify-center pt-1">
                     <div className="w-2 h-2 rounded-full animate-pulse" style={{ backgroundColor: '#0891b2' }} />

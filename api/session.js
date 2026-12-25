@@ -38,7 +38,7 @@ export default async function handler(req, res) {
     if (photo) {
       try {
         const { result } = await upstash(restUrl, token, ['LINDEX', `ds:photo:${photo}`, 0]);
-        return res.status(200).json({ photo: result ? JSON.parse(result) : null });
+        return res.status(200).json({ photo: result || null });
       } catch (err) {
         console.error('Session photo GET error:', err.message);
         return res.status(500).json({ error: 'Could not read photo' });
@@ -71,8 +71,7 @@ export default async function handler(req, res) {
     try {
       const { result } = await upstash(restUrl, token, ['GET', `ds:session:${id}`]);
       if (!result) return res.status(200).json({ ready: false });
-      const data = JSON.parse(result);
-      return res.status(200).json({ ready: true, ...data });
+      return res.status(200).json({ ready: true, payload: result });
     } catch (err) {
       console.error('Session GET error:', err);
       return res.status(500).json({ error: err.message });
@@ -126,17 +125,18 @@ export default async function handler(req, res) {
       }
     }
 
-    const { sessionId, heartbeat, photo, dictation, mode, history, examination, assessment_and_plan, document, icd10_codes, cpt_codes } = body;
+    const { sessionId, heartbeat, photo, dictation, mode, payload } = body;
     if (!sessionId) return res.status(400).json({ error: 'Missing sessionId' });
+
+    // Photos, dictation and results arrive already encrypted by the phone. The server never
+    // has the key, and refuses anything sent as plain text.
+    const sealed = (v, max) => typeof v === 'string' && v.startsWith('v1.') && v.length <= max;
 
     // Phone photo — held for the desktop to pull (15 minutes at most, removed once pulled)
     if (photo) {
-      const { name, mimeType, data } = photo;
-      if (!['image/jpeg', 'image/png'].includes(mimeType) || typeof data !== 'string' || data.length > 950000) {
-        return res.status(400).json({ error: 'Unsupported or oversized photo' });
-      }
+      if (!sealed(photo, 950000)) return res.status(400).json({ error: 'Unsupported or oversized photo' });
       try {
-        await upstash(restUrl, token, ['RPUSH', `ds:photo:${sessionId}`, JSON.stringify({ name: String(name).slice(0, 80), mimeType, data })]);
+        await upstash(restUrl, token, ['RPUSH', `ds:photo:${sessionId}`, photo]);
         await upstash(restUrl, token, ['EXPIRE', `ds:photo:${sessionId}`, 900]);
         return res.status(200).json({ ok: true });
       } catch (err) {
@@ -146,11 +146,10 @@ export default async function handler(req, res) {
     }
 
     // Phone dictation — append a text chunk for the desktop to pull (kept 1 hour, removed once pulled)
-    if (typeof dictation === 'string') {
-      const text = dictation.trim().slice(0, 20000);
-      if (!text) return res.status(400).json({ error: 'Empty dictation' });
+    if (dictation !== undefined) {
+      if (!sealed(dictation, 120000)) return res.status(400).json({ error: 'Unsupported or oversized dictation' });
       try {
-        await upstash(restUrl, token, ['RPUSH', `ds:dict:${sessionId}`, text]);
+        await upstash(restUrl, token, ['RPUSH', `ds:dict:${sessionId}`, dictation]);
         await upstash(restUrl, token, ['EXPIRE', `ds:dict:${sessionId}`, 3600]);
         return res.status(200).json({ ok: true });
       } catch (err) {
@@ -170,9 +169,9 @@ export default async function handler(req, res) {
     }
 
     try {
-      const value = JSON.stringify({ mode, history, examination, assessment_and_plan, document, icd10_codes, cpt_codes });
+      if (!sealed(payload, 500000)) return res.status(400).json({ error: 'Unsupported or oversized result' });
       // Store for 2 hours (7200 seconds)
-      await upstash(restUrl, token, ['SET', `ds:session:${sessionId}`, value, 'EX', 7200]);
+      await upstash(restUrl, token, ['SET', `ds:session:${sessionId}`, payload, 'EX', 7200]);
       return res.status(200).json({ ok: true });
     } catch (err) {
       console.error('Session POST error:', err);
