@@ -1,5 +1,6 @@
 import https from 'https';
 import crypto from 'crypto';
+import { LATERALITY_RULES, checkLaterality } from './_laterality.js';
 
 function timingSafeEqual(a, b) {
   const bufA = Buffer.from(String(a));
@@ -74,7 +75,7 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: 'Missing audioData or mimeType in request body.' });
   }
 
-  const prompt = mode === 'dictate' ? `Transcribe this audio recording as dictated text. The speech may be in any language — translate it into natural English words (do NOT transliterate). Correct obvious slips in medical terminology, and add punctuation and paragraph breaks. Do not add speaker labels, commentary or anything that was not said. If there is no intelligible speech, return an empty string.
+  const prompt = mode === 'dictate' ? `Transcribe this audio recording as dictated text. The speech may be in any language — translate it into natural English words (do NOT transliterate). Correct obvious slips in medical terminology, and add punctuation and paragraph breaks. Keep every "right" and "left" exactly as spoken, and never add a side that was not said. Do not add speaker labels, commentary or anything that was not said. If there is no intelligible speech, return an empty string.
 
 Return ONLY valid JSON, no markdown fences:
 { "text": "..." }`
@@ -213,7 +214,7 @@ Return ONLY valid JSON, no markdown fences, no extra text. Use this exact struct
     ...attachmentParts,
     // Audio — optional for the insurance workspace
     ...(audioData && mimeType ? [{ inlineData: { mimeType, data: audioData } }] : []),
-    { text: prompt },
+    { text: mode === 'dictate' ? prompt : prompt + LATERALITY_RULES },
   ];
 
   const requestBody = JSON.stringify({
@@ -298,12 +299,14 @@ Return ONLY valid JSON, no markdown fences, no extra text. Use this exact struct
       return res.status(200).json({ text: typeof result.text === 'string' ? result.text : '' });
     }
 
-    const icd10Codes = Array.isArray(result.icd10_codes) ? result.icd10_codes : [];
+    const rawIcd = Array.isArray(result.icd10_codes) ? result.icd10_codes : [];
+    const rawCpt = Array.isArray(result.cpt_codes) ? result.cpt_codes : [];
+    const icd10Codes = checkLaterality(rawIcd, rawCpt);
+    const checkedCpt = checkLaterality(rawCpt, rawIcd);
 
     if (mode === 'insurance_doc') {
       const document = typeof result.document === 'string' ? result.document : '';
-      const cptCodes = Array.isArray(result.cpt_codes) ? result.cpt_codes : [];
-      return res.status(200).json({ document, icd10_codes: icd10Codes, cpt_codes: cptCodes });
+      return res.status(200).json({ document, icd10_codes: icd10Codes, cpt_codes: checkedCpt });
     }
 
     if (mode === 'certificate' || mode === 'insurance') {
@@ -314,9 +317,7 @@ Return ONLY valid JSON, no markdown fences, no extra text. Use this exact struct
     const history = result.history && typeof result.history === 'object' ? result.history : {};
     const examination = typeof result.examination === 'string' ? result.examination : '';
     const assessmentAndPlan = typeof result.assessment_and_plan === 'string' ? result.assessment_and_plan : '';
-    const cptCodes = Array.isArray(result.cpt_codes) ? result.cpt_codes : [];
-
-    return res.status(200).json({ history, examination, assessment_and_plan: assessmentAndPlan, icd10_codes: icd10Codes, cpt_codes: cptCodes });
+    return res.status(200).json({ history, examination, assessment_and_plan: assessmentAndPlan, icd10_codes: icd10Codes, cpt_codes: checkedCpt });
 
   } catch (err) {
     console.error('Transcription handler error:', err);

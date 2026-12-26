@@ -28,8 +28,12 @@ interface ClinicalHistory {
   allergies: string;
   social_history: string;
 }
-interface ICD10Code { code: string; description: string; }
-interface CPTCode { code: string; description: string; }
+interface ICD10Code { code: string; description: string; side?: string; sideEvidence?: string; modifier?: string; warning?: string; }
+type CPTCode = ICD10Code;
+
+const fullCode = (c: ICD10Code) => c.modifier ? `${c.code}-${c.modifier}` : c.code;
+// A flagged code keeps its flag when pasted into another system
+const codeLine = (c: ICD10Code) => `${fullCode(c)} — ${c.description}${c.warning ? ` [CHECK SIDE: ${c.warning}]` : ''}`;
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -810,9 +814,9 @@ export default function App() {
     copy(lines, setNoteCopied);
   };
   const copyIcd = () =>
-    copy(icd10Codes.map(c => `${c.code} — ${c.description}`).join('\n'), setIcdCopied);
+    copy(icd10Codes.map(codeLine).join('\n'), setIcdCopied);
   const copyCpt = () =>
-    copy(cptCodes.map(c => `${c.code} — ${c.description}`).join('\n'), setCptCopied);
+    copy(cptCodes.map(codeLine).join('\n'), setCptCopied);
 
   // ── Shared sub-components ──────────────────────────────────────────────────
 
@@ -820,7 +824,7 @@ export default function App() {
     title, codes, copied, onCopy, disclaimer,
   }: {
     title: string;
-    codes: { code: string; description: string }[];
+    codes: ICD10Code[];
     copied: boolean;
     onCopy: () => void;
     disclaimer?: string;
@@ -849,9 +853,13 @@ export default function App() {
               <div key={i} className="flex items-start gap-4 py-3 border-b border-slate-800 last:border-0">
                 <span className="font-mono font-bold text-sm shrink-0 px-2 py-0.5 rounded"
                   style={{ backgroundColor: '#0891b215', color: '#0891b2', border: '1px solid #0891b230' }}>
-                  {c.code}
+                  {fullCode(c)}
                 </span>
-                <span className="text-slate-200 text-sm leading-relaxed">{c.description}</span>
+                <span className="text-slate-200 text-sm leading-relaxed">
+                  {c.description}
+                  {c.sideEvidence && <span className="block text-xs text-slate-500">Side from: “{c.sideEvidence}”</span>}
+                  {c.warning && <span className="block text-xs text-amber-400 mt-1">⚠️ {c.warning}</span>}
+                </span>
               </div>
             ))}
           </div>
